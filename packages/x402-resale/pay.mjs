@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: Apache-2.0
+// A small x402 client for the "exact" EVM scheme on Base mainnet USDC: call, read the 402, sign an EIP-3009
+// TransferWithAuthorization for the cheapest acceptable option, call again with the payment. Speaks x402 v1
+// (X-PAYMENT) and v2 (PAYMENT-REQUIRED / PAYMENT-SIGNATURE). Adapted from SilkBroad/silkbroad
+// integration/testnet-payment/x402-upstream.mjs.
+import { randomBytes } from 'node:crypto';
+import { getAddress } from 'viem';
+import { BASE_USDC } from './catalog.mjs';
+
+const V1_NAMES = { base: 'eip155:8453' };
+const NETWORKS = ['eip155:8453'];
+const MAX_REQUIRED = 16 * 1024;
+export const MAX_RESPONSE = 1024 * 1024;
+const MAX_WINDOW = 3600;
+const TIMEOUT_MS = 120_000;
+const TYPES = {
+  TransferWithAuthorization: [
+    { name: 'from', type: 'address' }, { name: 'to', type: 'address' }, { name: 'value', type: 'uint256' },
+    { name: 'validAfter', type: 'uint256' }, { name: 'validBefore', type: 'uint256' }, { name: 'nonce', type: 'bytes32' },
+  ],
+};
+
+export class UpstreamError extends Error {}
+const need = (cond, message) => { if (!cond) throw new UpstreamError(message); };
+const b64 = value => Buffer.from(JSON.stringify(value)).toString('base64');
+
+async function readBody(response, limit) {
+  const reader = response.body?.getReader();
+  const chunks = [];
+  let size = 0;
+  if (reader) for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > limit) { await reader.cancel().catch(() => {}); need(false, 'upstream answer over ' + limit + ' bytes'); }
+    chunks.push(value);
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  try { return JSON.parse(text); } catch { return text; }
+}
+
+// The cheapest option we can pay: exact, Base mainnet, USDC, at most maxAtoms.
+export function chooseRequirement(required, maxAtoms) {
+  need(required && typeof required === 'object' && Array.isArray(required.accepts), 'upstream 402 has no accepts list');
+  const usable = [];
+  for (const a of required.accepts.slice(0, 16)) {
+    if (!a || typeof a !== 'object' || a.scheme !== 'exact') continue;
+    const network = V1_NAMES[a.network] ?? a.network;
+    if (!NETWORKS.includes(network)) continue;
+    const amount = a.amount ?? a.maxAmountRequired;
+    if (typeof amount !== 'string' || !/^[1-9][0-9]{0,15}$/.test(amount) || Number(amount) > maxAtoms) continue;
+    if (typeof a.asset !== 'string' || a.asset.toLowerCase() !== BASE_USDC || typeof a.payTo !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(a.payTo)) continue;
+    if (typeof a.extra?.name !== 'string' || typeof a.extra?.version !== 'string') continue;
+    usable.push({ accepted: a, chainId: 8453, atoms: Number(amount), asset: getAddress(BASE_USDC), payTo: getAddress(a.payTo.toLowerCase()),
+      name: a.extra.name, version: a.extra.version, seconds: Math.min(Number(a.maxTimeoutSeconds) || 60, MAX_WINDOW) });
+  }
+  need(usable.length > 0, 'upstream asks for no payment we accept (exact, Base USDC, at most ' + maxAtoms + ' atoms)');
+  return usable.sort((x, y) => x.atoms - y.atoms)[0];
+}
+
+// GET input goes in the query: a flat object of strings, numbers and booleans.
+export function queryUrl(url, input) {
+  const target = new URL(url);
+  for (const [key, value] of Object.entries(input ?? {})) {
+    need(['string', 'number', 'boolean'].includes(typeof value), 'GET input values must be strings, numbers or booleans (' + key + ' is not)');
+    target.searchParams.set(key, String(value));
+  }
+  need(target.href.length <= 8192, 'GET input makes the URL over 8192 characters');
+  return target.href;
+}
+
+// One paid call. method null means unknown: try POST, then GET, unpaid, and pay the one that answers 402.
+// Returns { output, paid: { atoms, payTo } | null, method }.
+export async function payX402({ url, input, method, account, maxAtoms, fetch: fetchImpl = globalThis.fetch,
+  now = () => Math.floor(Date.now() / 1000), signal }) {
+  need(Number.isSafeInteger(maxAtoms) && maxAtoms > 0, 'per-call cap must be a positive integer');
+  const call = (how, headers) => {
+    const get = how === 'GET';
+    return fetchImpl(get ? queryUrl(url, input) : url, {
+      method: how, redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS),
+      headers: get ? { accept: 'application/json', ...headers } : { 'content-type': 'application/json', accept: 'application/json', ...headers },
+      ...(get ? {} : { body: JSON.stringify(input ?? {}) }),
+    });
+  };
+  const tries = method ? [method] : ['POST', 'GET'];
+  let first, how;
+  for (const t of tries) {
+    how = t;
+    first = await call(how, {});
+    if (first.status === 402 || ![404, 405].includes(first.status) || t === tries.at(-1)) break;
+    await first.body?.cancel().catch(() => {});
+  }
+  if (first.status !== 402) {
+    const output = await readBody(first, MAX_RESPONSE);
+    need(first.ok, 'upstream answered HTTP ' + first.status);
+    return { output, paid: null, method: how };
+  }
+  const header = first.headers.get('payment-required');
+  let required;
+  if (header) {
+    need(header.length <= MAX_REQUIRED, 'upstream PAYMENT-REQUIRED too large');
+    try { required = JSON.parse(Buffer.from(header, 'base64').toString('utf8')); } catch { need(false, 'upstream PAYMENT-REQUIRED is not base64 JSON'); }
+    await first.body?.cancel().catch(() => {});
+  } else required = await readBody(first, MAX_REQUIRED);
+  const pick = chooseRequirement(required, maxAtoms);
+  const nonce = '0x' + randomBytes(32).toString('hex');
+  const validAfter = now() - 60, validBefore = now() + pick.seconds;
+  const signature = await account.signTypedData({
+    domain: { name: pick.name, version: pick.version, chainId: pick.chainId, verifyingContract: pick.asset },
+    types: TYPES, primaryType: 'TransferWithAuthorization',
+    message: { from: account.address, to: pick.payTo, value: BigInt(pick.atoms), validAfter: BigInt(validAfter), validBefore: BigInt(validBefore), nonce },
+  });
+  const authorization = { from: account.address, to: pick.payTo, value: String(pick.atoms), validAfter: String(validAfter),
+    validBefore: String(validBefore), nonce };
+  const headers = required.x402Version === 1
+    ? { 'x-payment': b64({ x402Version: 1, scheme: 'exact', network: pick.accepted.network, payload: { signature, authorization } }) }
+    : { 'payment-signature': b64({ x402Version: 2, ...(required.resource ? { resource: required.resource } : {}), accepted: pick.accepted,
+      payload: { signature, authorization } }) };
+  const paid = await call(how, headers);
+  const output = await readBody(paid, MAX_RESPONSE);
+  need(paid.ok, 'upstream refused the paid call: HTTP ' + paid.status + (output?.error ? ' (' + String(output.error).slice(0, 200) + ')' : ''));
+  return { output, paid: { atoms: pick.atoms, payTo: pick.payTo }, method: how };
+}

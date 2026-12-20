@@ -1,0 +1,13 @@
+{
+  "name": "@silkbroad/connector-embeddings",
+  "version": "0.1.0",
+  "description": "SilkBroad connector that sells text embeddings from an open-weight model run in-process (embeddings/bge-small-v1)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": { "silkbroad-connector-embeddings": "./index.mjs" },
+  "exports": "./index.mjs",
+  "files": ["index.mjs", "README.md"],
+  "engines": { "node": ">=22" },
+  "peerDependencies": { "@huggingface/transformers": "^3.0.0" },
+  "peerDependenciesMeta": { "@huggingface/transformers": { "optional": true } }
+}

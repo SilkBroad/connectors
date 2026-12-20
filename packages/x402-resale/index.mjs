@@ -1,0 +1,221 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: Apache-2.0
+// Resells the whole public x402 market on SilkBroad. The catalog is every endpoint the x402 discovery lists know
+// that takes Base mainnet USDC (catalog.mjs), refreshed on a timer; nobody picks entries by hand. Prices vary per
+// endpoint, so the connector serves a ladder of fixed-price services, one per price in credits:
+// x402/call-N-v1 sells any catalog endpoint whose price is N credits (1 credit = 1000 USDC atoms = $0.001):
+//   N = ceil(upstream atoms / 1000) + margin
+// Input { "resource": "<catalog id>", "input": { ... } }: input is the upstream's JSON body (POST) or query (GET).
+// Output: the upstream's answer. The seller's wallet pays the upstream, never more than the catalog price, and only
+// after the buyer's payment settled (the node's --pay-settle-first).
+//
+// HTTP transport only (SilkBroad/spec spec/connectors.md), one connector base URL per price:
+//   GET  /tier/N/describe, POST /tier/N/validate, POST /tier/N/run
+//   GET  /catalog.json    the public catalog: id, service, price, method, description, example
+//   GET  /offers.json     [{ url, offer }] for `silkbroad serve --connector-offers`
+//   GET  /health
+import { readFileSync, writeFileSync, renameSync, realpathSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { parseArgs } from 'node:util';
+import { pathToFileURL } from 'node:url';
+import { privateKeyToAccount } from 'viem/accounts';
+import { buildCatalog, SOURCES } from './catalog.mjs';
+import { payX402, UpstreamError } from './pay.mjs';
+
+export const MAX_BODY = 1024 * 1024 + 4096;
+export const ATOMS_PER_CREDIT = 1000;
+// The most a SilkBroad offer may promise (64 KiB); larger upstream answers fail the job, and the buyer is refunded.
+export const MAX_OUTPUT_BYTES = 65536;
+export const service = n => `x402/call-${n}-v1`;
+
+// The reseller's state and the connector protocol answers, transport-free.
+export function createReseller({ account, margin = 1, maxCredits = 50, catalog = null, catalogUrl, fetch, log = () => {} }) {
+  if (!Number.isSafeInteger(margin) || margin < 0) throw new Error('margin must be a whole number of credits >= 0');
+  if (!Number.isSafeInteger(maxCredits) || maxCredits <= margin || maxCredits > 1000) throw new Error('max credits must be above the margin and at most 1000');
+  let byId = new Map(), current = null;
+  const priceOf = entry => Math.ceil(entry.atoms / ATOMS_PER_CREDIT) + margin;
+  const tiers = Array.from({ length: maxCredits - margin }, (_, i) => margin + 1 + i);
+  const r = {
+    margin, maxCredits, tiers,
+    // Max upstream price the ladder can sell.
+    maxAtoms: (maxCredits - margin) * ATOMS_PER_CREDIT,
+    priceOf,
+    setCatalog(next) {
+      current = next;
+      byId = new Map(next.entries.filter(e => priceOf(e) <= maxCredits).map(e => [e.id, e]));
+    },
+    get size() { return byId.size; },
+    get catalog() { return current; },
+    publicCatalog() {
+      return {
+        updatedAt: current?.updatedAt ?? null, count: byId.size,
+        sources: (current?.sources ?? []).map(({ source, read, error }) => ({ source: new URL(source).host, read, ...(error ? { error } : {}) })),
+        margin, atomsPerCredit: ATOMS_PER_CREDIT,
+        input: '{ "resource": id, "input": upstream JSON body (POST) or query (GET) }',
+        entries: [...byId.values()].map(e => ({ id: e.id, service: service(priceOf(e)), price: priceOf(e),
+          method: e.method, description: e.description, ...(e.example ? { example: e.example } : {}) })),
+      };
+    },
+    describe(n) {
+      return { type: 'describe', service: service(n), details: {
+        resale: 'x402', price: n, input: { resource: 'catalog id', input: 'upstream body or query' },
+        maxOutputBytes: MAX_OUTPUT_BYTES, ...(catalogUrl ? { catalog: catalogUrl } : {}) } };
+    },
+    // null when fine, else the reason (a bad_input error: the buyer is not charged).
+    problem(n, input) {
+      if (!input || typeof input !== 'object' || Array.isArray(input)) return 'expected { resource, input }';
+      if (Object.keys(input).some(k => k !== 'resource' && k !== 'input')) return 'expected { resource, input } only';
+      if (typeof input.resource !== 'string') return 'resource must be a catalog id string';
+      if (input.input !== undefined && (typeof input.input !== 'object' || input.input === null || Array.isArray(input.input))) return 'input must be a JSON object';
+      const entry = byId.get(input.resource);
+      if (!entry) return current ? 'no such resource in the catalog' : 'the catalog is still loading, try again soon';
+      const price = priceOf(entry);
+      if (price !== n) return `this resource costs ${price} credits: buy ${service(price)}`;
+      if (entry.method === 'GET' && Object.values(input.input ?? {}).some(v => !['string', 'number', 'boolean'].includes(typeof v))) {
+        return 'GET input values must be strings, numbers or booleans';
+      }
+      return null;
+    },
+    validate(n, m) {
+      const error = r.problem(n, m.input);
+      return error ? { type: 'error', id: m.id, code: 'bad_input', message: error } : { type: 'valid', id: m.id };
+    },
+    async run(n, m, send, signal) {
+      const error = r.problem(n, m.input);
+      if (error) return send({ type: 'error', id: m.id, code: 'bad_input', message: error });
+      const entry = byId.get(m.input.resource);
+      try {
+        const result = await payX402({ url: entry.url, input: m.input.input ?? {}, method: entry.method, account,
+          maxAtoms: (n - margin) * ATOMS_PER_CREDIT, fetch, signal });
+        if (result.method !== entry.method) entry.method = result.method; // learned on first use
+        const text = typeof result.output === 'string' ? result.output : JSON.stringify(result.output);
+        const limit = Math.min(m.limits?.maxOutputBytes ?? MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES);
+        if (Buffer.byteLength(text) > limit) return send({ type: 'error', id: m.id, code: 'failed', message: 'upstream answer over ' + limit + ' bytes' });
+        send({ type: 'event', id: m.id, event: { event: 'upstream-paid', resource: entry.id, atoms: result.paid?.atoms ?? 0 } });
+        log({ event: 'upstream-paid', resource: entry.id, host: new URL(entry.url).host, atoms: result.paid?.atoms ?? 0, price: n });
+        send({ type: 'piece', id: m.id, text });
+        send({ type: 'done', id: m.id });
+      } catch (e) {
+        if (signal?.aborted) return;
+        const message = e instanceof UpstreamError ? e.message : 'upstream call failed: ' + String(e.message).slice(0, 200);
+        log({ event: 'upstream-failed', resource: entry.id, host: new URL(entry.url).host, error: message });
+        send({ type: 'error', id: m.id, code: 'failed', message });
+      }
+    },
+  };
+  if (catalog) r.setCatalog(catalog);
+  return r;
+}
+
+// The spec's HTTP transport, one connector per tier under /tier/N.
+export function serveHTTP(r, { port = 0, host = '127.0.0.1', publicBase } = {}) {
+  const server = createServer((req, res) => {
+    const json = (status, value, type = 'application/json') => {
+      res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' });
+      res.end(value === undefined ? '' : type === 'application/x-ndjson' ? value.map(m => JSON.stringify(m) + '\n').join('') : JSON.stringify(value));
+    };
+    const path = new URL(req.url, 'http://x').pathname;
+    if (req.method === 'GET' && path === '/health') return json(200, { ok: true, entries: r.size, updatedAt: r.catalog?.updatedAt ?? null });
+    // Any path ending in /catalog.json, so a proxy can publish it under its own prefix.
+    if (req.method === 'GET' && path.endsWith('/catalog.json')) return json(200, r.publicCatalog());
+    if (req.method === 'GET' && path === '/offers.json') {
+      const base = publicBase ?? `http://${req.headers.host}`;
+      return json(200, r.tiers.map(n => ({ url: `${base}/tier/${n}`, offer: n })));
+    }
+    const match = /^\/tier\/([1-9][0-9]{0,3})\/(describe|validate|run)$/.exec(path);
+    const n = match ? Number(match[1]) : NaN;
+    if (!match || !r.tiers.includes(n)) return json(404, { error: 'not found' });
+    const ndjson = (status, messages) => json(status, messages, 'application/x-ndjson');
+    if (match[2] === 'describe') return req.method === 'GET' ? ndjson(200, [r.describe(n)]) : json(405);
+    if (req.method !== 'POST') return json(405);
+    const chunks = [];
+    let size = 0;
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > MAX_BODY) { json(413); req.destroy(); } else chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (res.headersSent) return;
+      let m;
+      try { m = JSON.parse(Buffer.concat(chunks).toString()); } catch { return json(400); }
+      if (m?.type !== match[2] || typeof m.id !== 'string') return json(400);
+      if (m.type === 'validate') return ndjson(200, [r.validate(n, m)]);
+      const controller = new AbortController();
+      res.on('close', () => { if (!res.writableFinished) controller.abort(); });
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      res.flushHeaders();
+      void r.run(n, m, message => res.write(JSON.stringify(message) + '\n'), controller.signal).then(() => res.end());
+    });
+  });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => resolve(server));
+  });
+}
+
+// Keeps the catalog fresh: loads the cache file first, then rebuilds every refreshHours. A failed or empty rebuild
+// keeps the last good catalog.
+export function keepFresh(r, { cache, refreshHours = 6, build = buildCatalog, buildOptions = {}, log = () => {} }) {
+  if (cache) {
+    try { r.setCatalog(JSON.parse(readFileSync(cache, 'utf8'))); log({ event: 'catalog-cached', entries: r.size }); } catch { /* none yet */ }
+  }
+  let timer, stopped = false;
+  const refresh = async () => {
+    try {
+      const next = await build({ maxAtoms: r.maxAtoms, ...buildOptions });
+      log({ event: 'catalog-built', entries: next.entries.length, sources: next.sources });
+      if (next.entries.length > 0 && (!r.catalog || next.entries.length >= r.catalog.entries.length / 2 || next.sources.every(s => !s.error))) {
+        r.setCatalog(next);
+        if (cache) { writeFileSync(cache + '.tmp', JSON.stringify(next)); renameSync(cache + '.tmp', cache); }
+      }
+    } catch (error) {
+      log({ event: 'catalog-failed', error: error.message });
+    }
+    if (!stopped) timer = setTimeout(refresh, refreshHours * 3600_000).unref();
+  };
+  const first = refresh();
+  return { first, stop() { stopped = true; clearTimeout(timer); } };
+}
+
+const USAGE = `usage: silkbroad-connector-x402-resale --wallet KEYFILE [--http PORT] [--host HOST] [--margin CREDITS] [--max-credits N]
+  [--deny host,host] [--source URL]... [--cache FILE] [--refresh-hours H] [--public-url URL]`;
+
+export function configure(argv) {
+  const { values: o } = parseArgs({ args: argv, options: {
+    wallet: { type: 'string' }, http: { type: 'string' }, host: { type: 'string' }, margin: { type: 'string' },
+    'max-credits': { type: 'string' }, deny: { type: 'string' }, source: { type: 'string', multiple: true },
+    cache: { type: 'string' }, 'refresh-hours': { type: 'string' }, 'public-url': { type: 'string' } } });
+  const whole = (v, d, name, min = 0) => {
+    if (v === undefined) return d;
+    if (!/^\d+$/.test(v) || Number(v) < min) throw new Error(`--${name} must be a whole number >= ${min}\n${USAGE}`);
+    return Number(v);
+  };
+  if (!o.wallet) throw new Error(USAGE);
+  const port = whole(o.http, 8403, 'http');
+  if (port > 65535) throw new Error(USAGE);
+  return {
+    walletFile: o.wallet, port, host: o.host ?? '127.0.0.1',
+    margin: whole(o.margin, 1, 'margin'), maxCredits: whole(o['max-credits'], 50, 'max-credits', 2),
+    deny: (o.deny ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+    sources: o.source?.length ? o.source : SOURCES, cache: o.cache,
+    refreshHours: whole(o['refresh-hours'], 6, 'refresh-hours', 1), publicUrl: o['public-url']?.replace(/\/$/, ''),
+  };
+}
+
+const main = process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+if (main) {
+  let config;
+  try { config = configure(process.argv.slice(2)); } catch (error) { process.stderr.write(error.message + '\n'); process.exit(2); }
+  const log = event => process.stderr.write(JSON.stringify({ at: new Date().toISOString(), ...event }) + '\n');
+  const account = privateKeyToAccount(readFileSync(config.walletFile, 'utf8').trim());
+  const r = createReseller({ account, margin: config.margin, maxCredits: config.maxCredits, log,
+    catalogUrl: config.publicUrl ? config.publicUrl + '/catalog.json' : undefined });
+  const fresh = keepFresh(r, { cache: config.cache, refreshHours: config.refreshHours,
+    buildOptions: { sources: config.sources, deny: config.deny }, log });
+  const server = await serveHTTP(r, { port: config.port, host: config.host });
+  const { address, port } = server.address();
+  log({ event: 'listening', url: `http://${address.includes(':') ? `[${address}]` : address}:${port}`, payer: account.address, tiers: r.tiers.length });
+  const stop = () => { fresh.stop(); server.close(() => process.exit(0)); };
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+}

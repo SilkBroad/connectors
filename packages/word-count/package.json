@@ -1,0 +1,11 @@
+{
+  "name": "@silkbroad/connector-word-count",
+  "version": "0.1.0",
+  "description": "SilkBroad connector that counts words in a text (example and reference)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": { "silkbroad-connector-word-count": "./index.mjs" },
+  "exports": "./index.mjs",
+  "files": ["index.mjs", "README.md"],
+  "engines": { "node": ">=22" }
+}

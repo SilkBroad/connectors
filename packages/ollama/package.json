@@ -1,0 +1,11 @@
+{
+  "name": "@silkbroad/connector-ollama",
+  "version": "0.1.0",
+  "description": "SilkBroad connector that sells completions from a local Ollama daemon (inference/ollama-v1)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": { "silkbroad-connector-ollama": "./index.mjs" },
+  "exports": "./index.mjs",
+  "files": ["index.mjs", "README.md"],
+  "engines": { "node": ">=22" }
+}

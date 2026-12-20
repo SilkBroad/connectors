@@ -1,0 +1,36 @@
+# @silkbroad/connector-x402-resale
+
+Resells the whole public x402 market on SilkBroad, with nobody picking endpoints by hand. It reads every x402
+discovery list it is given (by default the Coinbase CDP Bazaar and PayAI's), keeps each endpoint that takes USDC on
+Base mainnet under the `exact` scheme within the price ladder, refreshes that catalog every 6 hours, and sells any
+entry through a ladder of fixed-price SilkBroad offers:
+
+- `x402/call-N-v1` sells every catalog endpoint whose price is N credits (1 credit = $0.001):
+  `N = ceil(upstream price in USDC atoms / 1000) + margin` (`--margin`, default 1 credit, covers settlement gas).
+- Input: `{ "resource": "<catalog id>", "input": { ... } }`. `input` is the upstream's JSON body (POST) or its query
+  parameters (GET). Output: the upstream's answer, at most 64 KiB.
+- The wrong tier for a resource is refused before payment, with the right service named:
+  `this resource costs 3 credits: buy x402/call-3-v1`.
+- The seller's wallet pays the upstream per call, never more than the price the catalog was built from, and only
+  after the buyer's payment has settled (run the node with `--pay-settle-first`). A failed call fails the job, and
+  the node refunds the buyer.
+
+Where the method is unknown, the connector tries POST and then GET, unpaid, and pays the one that answers 402.
+Hosts that are IP addresses, single labels or local/cluster names are never in the catalog; `--deny a.com,b.org`
+drops more (and their subdomains).
+
+## Run
+
+```sh
+silkbroad-connector-x402-resale --wallet seller.evmkey --http 8403 --cache /data/catalog.json \
+  --public-url https://node.example/x402 [--margin 1] [--max-credits 50] [--deny host,...] [--source URL]...
+curl -s http://127.0.0.1:8403/offers.json > offers.json      # [{ "url": ".../tier/N", "offer": N }]
+silkbroad serve ... --offer 2 --connector-url ... --connector-offers offers.json --pay-settle-first ...
+```
+
+HTTP connector transport only (SilkBroad/spec `spec/connectors.md`), one connector per price:
+`GET /tier/N/describe`, `POST /tier/N/validate`, `POST /tier/N/run`. Also `GET /catalog.json` (the public catalog:
+id, service, price, method, description, example input; not the upstream URL), `GET /offers.json` and `GET /health`.
+
+`ghcr.io/silkbroad/connector-x402-resale` (amd64, arm64; `.github/workflows/image-x402-resale.yml`) runs it on
+port 8403; mount the wallet key and pass `--wallet`.

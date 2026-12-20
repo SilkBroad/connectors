@@ -1,0 +1,11 @@
+{
+  "name": "@silkbroad/connector-llama",
+  "version": "0.1.0",
+  "description": "SilkBroad connector that sells completions from a local llama.cpp server (inference/llama-local-v1)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": { "silkbroad-connector-llama": "./index.mjs" },
+  "exports": "./index.mjs",
+  "files": ["index.mjs", "README.md"],
+  "engines": { "node": ">=22" }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "@silkbroad/openai-gateway",
+  "version": "0.1.0",
+  "description": "OpenAI-compatible local HTTP API that buys each completion through a SilkBroad buyer's MCP server",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": { "silkbroad-openai-gateway": "./index.mjs" },
+  "exports": "./index.mjs",
+  "files": ["index.mjs", "README.md"],
+  "engines": { "node": ">=22" }
+}

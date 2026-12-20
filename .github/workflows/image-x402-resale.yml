@@ -1,0 +1,61 @@
+name: image-x402-resale
+
+# Builds the x402 resale connector image (packages/x402-resale/image/Dockerfile) for amd64 and arm64 and checks that it
+# starts and describes a tier on each, offline, with a throwaway wallet. On main it is pushed to GHCR with the
+# workflow's own token. Tags: main, sha-<commit>, and main-<commit>-<run number> (sorts by build for Flux).
+on:
+  pull_request:
+    paths: ['packages/x402-resale/**', '.github/workflows/image-x402-resale.yml']
+  push:
+    branches: [main]
+    paths: ['packages/x402-resale/**', '.github/workflows/image-x402-resale.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image-x402-resale-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/silkbroad/connector-x402-resale
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - name: Build and check one describe per platform
+        run: |
+          docker buildx create --use --name multi
+          node -e "const c=require('crypto');process.stdout.write('0x'+c.randomBytes(32).toString('hex'))" > /tmp/k
+          chmod 644 /tmp/k
+          for arch in amd64 arm64; do
+            docker buildx build -f packages/x402-resale/image/Dockerfile --platform linux/$arch --load -t check:$arch .
+            docker run -d --rm --name check-$arch --platform linux/$arch --network none -v /tmp/k:/k:ro check:$arch \
+              --wallet /k --http 8403 --host 0.0.0.0
+            out=""
+            for i in $(seq 1 60); do
+              out=$(docker exec check-$arch node -e "
+                fetch('http://127.0.0.1:8403/tier/2/describe').then(r => r.text()).then(t => process.stdout.write(t), () => process.exit(1))" 2>/dev/null) && break
+              sleep 2
+            done
+            docker logs check-$arch
+            docker stop check-$arch
+            echo "$out" | node -e "
+              const m = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+              if (m.type !== 'describe' || m.service !== 'x402/call-2-v1') throw new Error('bad describe: ' + JSON.stringify(m));
+              console.log('$arch ok', m.service);"
+          done
+      - name: Push
+        if: github.event_name != 'pull_request'
+        run: |
+          SHA=${GITHUB_SHA::12}
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker buildx build -f packages/x402-resale/image/Dockerfile --platform linux/amd64,linux/arm64 --push \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --label org.opencontainers.image.licenses=Apache-2.0 \
+            -t "$IMAGE:main" -t "$IMAGE:sha-$SHA" -t "$IMAGE:main-$SHA-${{ github.run_number }}" .

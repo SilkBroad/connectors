@@ -1,0 +1,12 @@
+{
+  "name": "@silkbroad/connector-x402-resale",
+  "version": "0.1.0",
+  "description": "SilkBroad connector that resells every x402 endpoint in the public x402 discovery lists, priced through a ladder of fixed-price offers",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": { "silkbroad-connector-x402-resale": "./index.mjs" },
+  "exports": "./index.mjs",
+  "files": ["index.mjs", "catalog.mjs", "pay.mjs", "README.md"],
+  "engines": { "node": ">=22" },
+  "dependencies": { "viem": "^2.21.0" }
+}

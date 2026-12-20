@@ -1,0 +1,11 @@
+{
+  "name": "@silkbroad/connector-openai-upstream",
+  "version": "0.1.0",
+  "description": "SilkBroad connector that sells chat completions from any OpenAI-compatible API (inference/prompt-v1)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": { "silkbroad-connector-openai-upstream": "./index.mjs" },
+  "exports": "./index.mjs",
+  "files": ["index.mjs", "README.md"],
+  "engines": { "node": ">=22" }
+}

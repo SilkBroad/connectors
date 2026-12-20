@@ -1,0 +1,61 @@
+name: image-embeddings
+
+# Builds the embeddings connector image (packages/embeddings/image/Dockerfile) for amd64 and arm64 (Raspberry Pi
+# clusters) and checks one real embedding on each, offline, from the baked-in model. On main it is pushed to GHCR with
+# the workflow's own token. Tags: main, sha-<commit>, and main-<commit>-<run number> (sorts by build for Flux).
+on:
+  pull_request:
+    paths: ['packages/embeddings/**', '.github/workflows/image-embeddings.yml']
+  push:
+    branches: [main]
+    paths: ['packages/embeddings/**', '.github/workflows/image-embeddings.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image-embeddings-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/silkbroad/connector-embeddings
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - name: Build and check one embedding per platform
+        run: |
+          docker buildx create --use --name multi
+          for arch in amd64 arm64; do
+            docker buildx build -f packages/embeddings/image/Dockerfile --platform linux/$arch --load -t check:$arch .
+            docker run -d --rm --name check-$arch --platform linux/$arch --network none check:$arch
+            out=""
+            for i in $(seq 1 60); do
+              out=$(docker exec check-$arch node -e "
+                fetch('http://127.0.0.1:8402/run', { method: 'POST', body: JSON.stringify({ type: 'run', id: 'c', input: { text: 'hello world' }, meter: null, limits: { maxOutputBytes: 8192 } }) })
+                  .then(r => r.text()).then(t => process.stdout.write(t), () => process.exit(1))" 2>/dev/null) && break
+              sleep 2
+            done
+            docker logs check-$arch
+            docker stop check-$arch
+            echo "$out" | node -e "
+              const lines = require('fs').readFileSync(0, 'utf8').trim().split('\n').map(JSON.parse);
+              if (lines.at(-1)?.type !== 'done') throw new Error('no embedding: ' + JSON.stringify(lines.at(-1)));
+              const out = JSON.parse(lines.filter(l => l.type === 'piece').map(l => l.text).join(''));
+              if (out.model !== 'bge-small-en-v1.5' || out.embedding.length !== 384) throw new Error('bad output');
+              console.log('$arch ok', out.embedding.slice(0, 4));"
+          done
+      - name: Push
+        if: github.event_name != 'pull_request'
+        run: |
+          SHA=${GITHUB_SHA::12}
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker buildx build -f packages/embeddings/image/Dockerfile --platform linux/amd64,linux/arm64 --push \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --label org.opencontainers.image.licenses=Apache-2.0 \
+            -t "$IMAGE:main" -t "$IMAGE:sha-$SHA" -t "$IMAGE:main-$SHA-${{ github.run_number }}" .
