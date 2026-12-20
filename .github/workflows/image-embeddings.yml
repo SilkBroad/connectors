@@ -2,7 +2,7 @@ name: image-embeddings
 
 # Builds the embeddings connector image (packages/embeddings/image/Dockerfile) for amd64 and arm64 (Raspberry Pi
 # clusters) and checks one real embedding on each, offline, from the baked-in model. On main it is pushed to GHCR with
-# the workflow's own token. Tags: main, sha-<commit>, and main-<commit>-<run number> (sorts by build for Flux).
+# the workflow's own token. Tags: main, sha-<commit>, and main-<commit>-<unix time> (sorts by build for Flux).
 on:
   pull_request:
     paths: ['packages/embeddings/**', '.github/workflows/image-embeddings.yml']
@@ -58,4 +58,4 @@ jobs:
           docker buildx build -f packages/embeddings/image/Dockerfile --platform linux/amd64,linux/arm64 --push \
             --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
             --label org.opencontainers.image.licenses=Apache-2.0 \
-            -t "$IMAGE:main" -t "$IMAGE:sha-$SHA" -t "$IMAGE:main-$SHA-${{ github.run_number }}" .
+            -t "$IMAGE:main" -t "$IMAGE:sha-$SHA" -t "$IMAGE:main-$SHA-$(date -u +%s)" .
