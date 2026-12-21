@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from 'node:assert/strict';
+import { createDecipheriv, generateKeyPairSync, privateDecrypt } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -12,6 +13,7 @@ import { BASE_USDC, buildCatalog, entryOf, publicHost, readSource, resourceId } 
 import { payX402 } from './pay.mjs';
 import { createPlain, facilitatorClient, openJournal, refundNonce } from './plain.mjs';
 import { configure, createReseller, keepFresh, serveHTTP, service } from './index.mjs';
+import { callKind, createUsage, who } from './usage.mjs';
 
 const account = privateKeyToAccount(generatePrivateKey());
 const PAY_TO = '0x' + '11'.repeat(20);
@@ -244,7 +246,7 @@ test('remote MCP: initialize, tools/list and search_x402 over HTTP, notification
 });
 
 // The plain x402 endpoint in front of one upstream, with a stand-in facilitator that keeps a ledger of used nonces.
-async function plainSetup(t, { upstreamFetch, atoms = 2000, reprice, settle = true } = {}) {
+async function plainSetup(t, { upstreamFetch, atoms = 2000, reprice, settle = true, usage } = {}) {
   const up = await upstream({ atoms: reprice ?? atoms });
   t.after(up.close);
   const id = 'a'.repeat(16), used = new Set(), settled = [], state = { settle };
@@ -277,7 +279,7 @@ async function plainSetup(t, { upstreamFetch, atoms = 2000, reprice, settle = tr
     facilitator: facilitatorClient(`http://127.0.0.1:${facilitatorServer.address().port}`),
     used: async (who, nonce) => used.has(`${who} ${nonce}`.toLowerCase()) });
   const plain = make();
-  const server = await serveHTTP(r, { plain });
+  const server = await serveHTTP(r, { plain, usage });
   t.after(() => server.close());
   const buyer = privateKeyToAccount(generatePrivateKey());
   const url = `http://127.0.0.1:${server.address().port}/x402-resale/call/${id}`;
@@ -383,4 +385,44 @@ test('configure: the plain x402 options go together', () => {
   const { x402 } = configure(['--wallet', 'k', '--x402-url', 'https://a.example/call/', '--x402-facilitator', 'https://f.example', '--x402-journal', 'j']);
   assert.deepEqual([x402.url, x402.facilitator, x402.journal, x402.rpcs.length], ['https://a.example/call', 'https://f.example', 'j', 2]);
   assert.equal(configure(['--wallet', 'k']).x402, null);
+});
+
+test('usage: totals per day, action and kind of client, readable only with the private key', async t => {
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const spki = publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const { url, buyer } = await plainSetup(t, { usage: createUsage(spki) });
+  const base = url.replace(/\/x402-resale.*/, '');
+  const mcp = (message, agent) => fetch(base + '/mcp', { method: 'POST', headers: { 'user-agent': agent }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...message }) });
+  const search = query => ({ method: 'tools/call', params: { name: 'search_x402', arguments: { query } } });
+  await mcp({ method: 'initialize', params: {} }, 'Claude-User/1.0');
+  await mcp(search('weather'), 'Claude-User/1.0');
+  await mcp(search('secret words'), 'Claude-User/1.0');
+  await mcp(search(7), 'node');
+  await mcp({ method: 'ping' }, 'node');
+  await fetch(base + '/x402-resale/catalog.json', { headers: { 'user-agent': 'silkbroad-probe' } });
+  await fetch(url);
+  await fetch(url, { headers: { 'payment-signature': 'nonsense' } });
+  assert.equal((await payX402({ url, input: { q: 1 }, method: 'POST', account: buyer, maxAtoms: 3000 })).paid.atoms, 3000);
+  const res = await fetch(base + '/x402-resale/usage.json');
+  const sealed = await res.json();
+  const key = privateDecrypt({ key: privateKey, oaepHash: 'sha1' }, Buffer.from(sealed.key, 'base64'));
+  const data = Buffer.from(sealed.data, 'base64');
+  const aes = createDecipheriv('aes-256-gcm', key, Buffer.from(sealed.iv, 'base64')).setAuthTag(data.subarray(-16));
+  const text = Buffer.concat([aes.update(data.subarray(0, -16)), aes.final()]).toString();
+  assert.doesNotMatch(text, /secret|127\.0\.0\.1|0x/);
+  const { totals } = JSON.parse(text);
+  assert.deepEqual(Object.fromEntries(Object.entries(totals).map(([k, n]) => [k.slice(11), n])), {
+    'mcp-connect ai': 1, 'mcp-search ai': 1, 'mcp-search-no-hits ai': 1, 'mcp-search-refused tool': 1, 'catalog-read own-probe': 1,
+    // The buyer asks for the price once before it pays.
+    'call-price tool': 2, 'call-payment-refused tool': 1, 'call-answered tool': 1 });
+  assert.equal(who({ 'user-agent': 'Mozilla/5.0 Firefox/140', 'sec-fetch-mode': 'cors' }), 'person');
+  assert.equal(who({ 'user-agent': 'Mozilla/5.0 Firefox/140' }), 'tool');
+  assert.equal(callKind('POST', { 'x-payment': 'p' }, 502), 'call-failed');
+  assert.throws(() => configure(['--wallet', 'k', '--usage-key', 'nope']), /--usage-key/);
+  assert.ok(configure(['--wallet', 'k', '--usage-key', spki]).usage);
+});
+
+test('usage is off without a key', async t => {
+  const { url } = await plainSetup(t);
+  assert.equal((await fetch(url.replace(/call.*/, 'usage.json'))).status, 404);
 });
