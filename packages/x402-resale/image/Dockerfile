@@ -5,7 +5,7 @@ FROM node:22-slim
 WORKDIR /app
 COPY packages/x402-resale/package.json ./
 RUN npm install --omit=dev --no-audit --no-fund && npm cache clean --force
-COPY packages/x402-resale/index.mjs packages/x402-resale/catalog.mjs packages/x402-resale/pay.mjs LICENSE ./
+COPY packages/x402-resale/index.mjs packages/x402-resale/catalog.mjs packages/x402-resale/mcp.mjs packages/x402-resale/pay.mjs LICENSE ./
 USER node
 EXPOSE 8403
 ENTRYPOINT ["node", "index.mjs"]
