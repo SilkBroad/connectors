@@ -14,15 +14,19 @@
 //   GET  /catalog.json    the public catalog: id, service, price, method, description, example
 //   GET  /offers.json     [{ url, offer }] for `silkbroad serve --connector-offers`
 //   GET  /health
+//   GET|POST /call/ID     the same entry as a plain x402 endpoint, no SilkBroad client needed (plain.mjs; --x402-url)
 //   POST /mcp             read-only remote MCP server (streamable HTTP, JSON only): search_x402 over the catalog (mcp.mjs)
 import { readFileSync, writeFileSync, renameSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { createPublicClient, fallback, http, parseAbi } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
-import { buildCatalog, SOURCES } from './catalog.mjs';
+import { base } from 'viem/chains';
+import { BASE_USDC, buildCatalog, SOURCES } from './catalog.mjs';
 import { handleMcp } from './mcp.mjs';
 import { payX402, UpstreamError } from './pay.mjs';
+import { createPlain, facilitatorClient, openJournal } from './plain.mjs';
 
 export const MAX_BODY = 1024 * 1024 + 4096;
 export const ATOMS_PER_CREDIT = 1000;
@@ -31,14 +35,14 @@ export const MAX_OUTPUT_BYTES = 65536;
 export const service = n => `x402/call-${n}-v1`;
 
 // The reseller's state and the connector protocol answers, transport-free.
-export function createReseller({ account, margin = 1, maxCredits = 50, catalog = null, catalogUrl, fetch, log = () => {} }) {
+export function createReseller({ account, margin = 1, maxCredits = 50, catalog = null, catalogUrl, callUrl, fetch, log = () => {} }) {
   if (!Number.isSafeInteger(margin) || margin < 0) throw new Error('margin must be a whole number of credits >= 0');
   if (!Number.isSafeInteger(maxCredits) || maxCredits <= margin || maxCredits > 1000) throw new Error('max credits must be above the margin and at most 1000');
   let byId = new Map(), current = null;
   const priceOf = entry => Math.ceil(entry.atoms / ATOMS_PER_CREDIT) + margin;
   const tiers = Array.from({ length: maxCredits - margin }, (_, i) => margin + 1 + i);
   const r = {
-    margin, maxCredits, tiers,
+    margin, maxCredits, tiers, callUrl,
     // Max upstream price the ladder can sell.
     maxAtoms: (maxCredits - margin) * ATOMS_PER_CREDIT,
     priceOf,
@@ -67,6 +71,7 @@ export function createReseller({ account, margin = 1, maxCredits = 50, catalog =
         updatedAt: current?.updatedAt ?? null, count: byId.size,
         sources: (current?.sources ?? []).map(({ source, read, error }) => ({ source: new URL(source).host, read, ...(error ? { error } : {}) })),
         margin, atomsPerCredit: ATOMS_PER_CREDIT,
+        ...(callUrl ? { x402Url: callUrl + '/{id}' } : {}),
         input: '{ "resource": id, "input": upstream JSON body (POST) or query (GET) }',
         entries: [...byId.values()].map(e => ({ id: e.id, service: service(priceOf(e)), price: priceOf(e),
           method: e.method, description: e.description, ...(e.example ? { example: e.example } : {}) })),
@@ -119,12 +124,23 @@ export function createReseller({ account, margin = 1, maxCredits = 50, catalog =
       }
     },
   };
+  // The same goods for plain.mjs, which takes the payment itself. Prices are the ladder's, in USDC atoms.
+  r.plain = {
+    entry: id => byId.has(id) ? { description: byId.get(id).description, atoms: priceOf(byId.get(id)) * ATOMS_PER_CREDIT } : null,
+    problem: (id, input) => r.problem(priceOf(byId.get(id)), { resource: id, input }),
+    async call(id, input, hooks) {
+      const entry = byId.get(id);
+      const result = await payX402({ url: entry.url, input, method: entry.method, account, maxAtoms: entry.atoms, fetch, ...hooks });
+      if (result.method !== entry.method) entry.method = result.method;
+      return result;
+    },
+  };
   if (catalog) r.setCatalog(catalog);
   return r;
 }
 
 // The spec's HTTP transport, one connector per tier under /tier/N.
-export function serveHTTP(r, { port = 0, host = '127.0.0.1', publicBase } = {}) {
+export function serveHTTP(r, { port = 0, host = '127.0.0.1', publicBase, plain } = {}) {
   const server = createServer((req, res) => {
     const json = (status, value, type = 'application/json') => {
       res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' });
@@ -140,6 +156,10 @@ export function serveHTTP(r, { port = 0, host = '127.0.0.1', publicBase } = {}) 
     }
     // Any path ending in /mcp, like catalog.json. Open to browsers (CORS); stateless, so no session id and no SSE stream.
     if (path === '/mcp' || path.endsWith('/mcp')) return mcpHTTP(r, req, res);
+    const call = plain && /\/call\/([^/]+)$/.exec(path);
+    if (call) {
+      return void plain.handle(req, res, call[1]).catch(() => { if (res.headersSent) res.destroy(); else json(500, { error: 'internal error' }); });
+    }
     const match = /^\/tier\/([1-9][0-9]{0,3})\/(describe|validate|run)$/.exec(path);
     const n = match ? Number(match[1]) : NaN;
     if (!match || !r.tiers.includes(n)) return json(404, { error: 'not found' });
@@ -222,13 +242,15 @@ export function keepFresh(r, { cache, refreshHours = 6, build = buildCatalog, bu
 }
 
 const USAGE = `usage: silkbroad-connector-x402-resale --wallet KEYFILE [--http PORT] [--host HOST] [--margin CREDITS] [--max-credits N]
-  [--deny host,host] [--source URL]... [--cache FILE] [--refresh-hours H] [--public-url URL]`;
+  [--deny host,host] [--source URL]... [--cache FILE] [--refresh-hours H] [--public-url URL]
+  [--x402-url URL --x402-facilitator URL --x402-journal FILE [--x402-rpc URL]...]  # sell each entry at URL/ID to any x402 client`;
 
 export function configure(argv) {
   const { values: o } = parseArgs({ args: argv, options: {
     wallet: { type: 'string' }, http: { type: 'string' }, host: { type: 'string' }, margin: { type: 'string' },
     'max-credits': { type: 'string' }, deny: { type: 'string' }, source: { type: 'string', multiple: true },
-    cache: { type: 'string' }, 'refresh-hours': { type: 'string' }, 'public-url': { type: 'string' } } });
+    cache: { type: 'string' }, 'refresh-hours': { type: 'string' }, 'public-url': { type: 'string' },
+    'x402-url': { type: 'string' }, 'x402-facilitator': { type: 'string' }, 'x402-journal': { type: 'string' }, 'x402-rpc': { type: 'string', multiple: true } } });
   const whole = (v, d, name, min = 0) => {
     if (v === undefined) return d;
     if (!/^\d+$/.test(v) || Number(v) < min) throw new Error(`--${name} must be a whole number >= ${min}\n${USAGE}`);
@@ -237,7 +259,13 @@ export function configure(argv) {
   if (!o.wallet) throw new Error(USAGE);
   const port = whole(o.http, 8403, 'http');
   if (port > 65535) throw new Error(USAGE);
+  const plain = ['x402-url', 'x402-facilitator', 'x402-journal'].map(name => o[name]);
+  if (plain.some(v => v !== undefined) !== plain.every(v => v !== undefined) || (o['x402-rpc'] && !o['x402-url'])) {
+    throw new Error(`--x402-url, --x402-facilitator and --x402-journal go together\n${USAGE}`);
+  }
   return {
+    x402: o['x402-url'] === undefined ? null : { url: o['x402-url'].replace(/\/+$/, ''), facilitator: o['x402-facilitator'],
+      journal: o['x402-journal'], rpcs: o['x402-rpc'] ?? ['https://mainnet.base.org', 'https://base-rpc.publicnode.com'] },
     walletFile: o.wallet, port, host: o.host ?? '127.0.0.1',
     margin: whole(o.margin, 1, 'margin'), maxCredits: whole(o['max-credits'], 50, 'max-credits', 2),
     deny: (o.deny ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
@@ -252,14 +280,30 @@ if (main) {
   try { config = configure(process.argv.slice(2)); } catch (error) { process.stderr.write(error.message + '\n'); process.exit(2); }
   const log = event => process.stderr.write(JSON.stringify({ at: new Date().toISOString(), ...event }) + '\n');
   const account = privateKeyToAccount(readFileSync(config.walletFile, 'utf8').trim());
-  const r = createReseller({ account, margin: config.margin, maxCredits: config.maxCredits, log,
+  const r = createReseller({ account, margin: config.margin, maxCredits: config.maxCredits, log, callUrl: config.x402?.url,
     catalogUrl: config.publicUrl ? config.publicUrl + '/catalog.json' : undefined });
   const fresh = keepFresh(r, { cache: config.cache, refreshHours: config.refreshHours,
     buildOptions: { sources: config.sources, deny: config.deny }, log });
-  const server = await serveHTTP(r, { port: config.port, host: config.host });
+  let plain, sweeper;
+  if (config.x402) {
+    const chain = createPublicClient({ chain: base, transport: fallback(config.x402.rpcs.map(url => http(url))) });
+    const abi = parseAbi(['function authorizationState(address authorizer, bytes32 nonce) view returns (bool)']);
+    plain = createPlain({ sell: r.plain, account, url: config.x402.url, log, journal: openJournal(config.x402.journal),
+      facilitator: facilitatorClient(config.x402.facilitator),
+      used: (authorizer, nonce) => chain.readContract({ address: BASE_USDC, abi, functionName: 'authorizationState', args: [authorizer, nonce] }) });
+    let sweeping = false;
+    const sweep = async () => {
+      if (sweeping) return;
+      sweeping = true;
+      try { await plain.sweep(); } catch (error) { log({ event: 'plain-sweep-failed', error: error.message }); } finally { sweeping = false; }
+    };
+    void sweep();
+    sweeper = setInterval(sweep, 60_000);
+  }
+  const server = await serveHTTP(r, { port: config.port, host: config.host, plain });
   const { address, port } = server.address();
   log({ event: 'listening', url: `http://${address.includes(':') ? `[${address}]` : address}:${port}`, payer: account.address, tiers: r.tiers.length });
-  const stop = () => { fresh.stop(); server.close(() => process.exit(0)); };
+  const stop = () => { fresh.stop(); clearInterval(sweeper); server.close(() => process.exit(0)); };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
 }

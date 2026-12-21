@@ -19,6 +19,20 @@ Where the method is unknown, the connector tries POST and then GET, unpaid, and 
 Hosts that are IP addresses, single labels or local/cluster names are never in the catalog; `--deny a.com,b.org`
 drops more (and their subdomains).
 
+## Plain x402 URLs
+
+With `--x402-url https://host/path --x402-facilitator URL --x402-journal FILE`, every catalog entry can also be bought at
+`https://host/path/<catalog id>` by any x402 client (v1 or v2, `exact`, Base USDC), at the same price. GET with query
+parameters or POST with a JSON body both work; the connector calls the upstream with its own method and returns its
+answer as is.
+
+- The upstream is asked for its price, unpaid, before the buyer is charged. Then the buyer's payment is settled
+  through the facilitator, and only then is the upstream paid.
+- If the call fails after the buyer was charged, the buyer is refunded on chain within about 10 minutes. The exception is
+  an upstream that took our payment: then there is no refund, as when buying from it directly.
+- Keep the journal on a volume that survives restarts, and run one instance per journal: it holds the refunds still due.
+- The 402 carries no Bazaar discovery extension.
+
 ## Run
 
 ```sh

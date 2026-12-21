@@ -9,6 +9,8 @@ import { recoverTypedDataAddress } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { checkTranscript } from '../../test/spec/connector.mjs';
 import { BASE_USDC, buildCatalog, entryOf, publicHost, readSource, resourceId } from './catalog.mjs';
+import { payX402 } from './pay.mjs';
+import { createPlain, facilitatorClient, openJournal, refundNonce } from './plain.mjs';
 import { configure, createReseller, keepFresh, serveHTTP, service } from './index.mjs';
 
 const account = privateKeyToAccount(generatePrivateKey());
@@ -239,4 +241,146 @@ test('remote MCP: initialize, tools/list and search_x402 over HTTP, notification
   assert.equal((await fetch(url, { method: 'OPTIONS' })).status, 204);
   assert.equal((await fetch(url, { method: 'POST', body: '{' })).status, 400);
   assert.equal((await fetch(url.replace('/mcp', '/x402-resale/mcp'), { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'ping' }) })).status, 200);
+});
+
+// The plain x402 endpoint in front of one upstream, with a stand-in facilitator that keeps a ledger of used nonces.
+async function plainSetup(t, { upstreamFetch, atoms = 2000, reprice, settle = true } = {}) {
+  const up = await upstream({ atoms: reprice ?? atoms });
+  t.after(up.close);
+  const id = 'a'.repeat(16), used = new Set(), settled = [], state = { settle };
+  const facilitatorServer = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const { x402Version, paymentPayload: p, paymentRequirements: q } = JSON.parse(Buffer.concat(chunks).toString());
+    assert.equal(x402Version, p.x402Version);
+    const a = p.payload.authorization;
+    const signer = await recoverTypedDataAddress({ domain: { ...q.extra, chainId: 8453, verifyingContract: q.asset },
+      types: { TransferWithAuthorization: [{ name: 'from', type: 'address' }, { name: 'to', type: 'address' }, { name: 'value', type: 'uint256' },
+        { name: 'validAfter', type: 'uint256' }, { name: 'validBefore', type: 'uint256' }, { name: 'nonce', type: 'bytes32' }] },
+      primaryType: 'TransferWithAuthorization',
+      message: { ...a, value: BigInt(a.value), validAfter: BigInt(a.validAfter), validBefore: BigInt(a.validBefore) }, signature: p.payload.signature });
+    const good = signer === a.from && a.to === q.payTo && a.value === (q.amount ?? q.maxAmountRequired);
+    const key = `${a.from} ${a.nonce}`.toLowerCase();
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/verify') return res.end(JSON.stringify(good ? { isValid: true, payer: a.from } : { isValid: false, invalidReason: 'invalid_signature' }));
+    if (!good || !state.settle || used.has(key)) return res.end(JSON.stringify({ success: false, errorReason: 'insufficient_funds' }));
+    used.add(key);
+    settled.push({ from: a.from, to: a.to, atoms: Number(a.value), nonce: a.nonce });
+    res.end(JSON.stringify({ success: true, transaction: '0x' + 'ab'.repeat(32), network: q.network, payer: a.from }));
+  });
+  await new Promise(r => facilitatorServer.listen(0, '127.0.0.1', r));
+  t.after(() => facilitatorServer.close());
+  const file = join(mkdtempSync(join(tmpdir(), 'plain-')), 'sales.jsonl');
+  const r = createReseller({ account, margin: 1, maxCredits: 10, callUrl: 'https://shop.example/call', fetch: upstreamFetch,
+    catalog: catalogOf({ id, url: up.url, method: 'POST', atoms, description: 'Weather' }) });
+  const make = () => createPlain({ sell: r.plain, account, url: r.callUrl, journal: openJournal(file),
+    facilitator: facilitatorClient(`http://127.0.0.1:${facilitatorServer.address().port}`),
+    used: async (who, nonce) => used.has(`${who} ${nonce}`.toLowerCase()) });
+  const plain = make();
+  const server = await serveHTTP(r, { plain });
+  t.after(() => server.close());
+  const buyer = privateKeyToAccount(generatePrivateKey());
+  const url = `http://127.0.0.1:${server.address().port}/x402-resale/call/${id}`;
+  return { id, up, used, settled, state, r, plain, make, buyer, url, file };
+}
+const later = async (t, seconds, run) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + seconds * 1000 });
+  try { return await run(); } finally { t.mock.timers.reset(); }
+};
+
+test('plain URL: an unpaid call gets v2 terms in the header and v1 terms in the body', async t => {
+  const { url, id, r, settled } = await plainSetup(t);
+  for (const method of ['GET', 'POST', 'HEAD']) {
+    const res = await fetch(url, { method });
+    assert.equal(res.status, 402);
+    const v2 = JSON.parse(Buffer.from(res.headers.get('payment-required'), 'base64').toString());
+    assert.equal(v2.resource.url, 'https://shop.example/call/' + id);
+    assert.equal(v2.extensions, undefined);
+    assert.deepEqual([v2.accepts[0].amount, v2.accepts[0].network, v2.accepts[0].payTo], ['3000', 'eip155:8453', account.address]);
+    if (method !== 'HEAD') {
+      const v1 = await res.json();
+      assert.deepEqual([v1.x402Version, v1.accepts[0].maxAmountRequired, v1.accepts[0].network], [1, '3000', 'base']);
+    }
+  }
+  assert.equal((await fetch(url.slice(0, -1) + 'b')).status, 404);
+  assert.equal((await fetch(url, { method: 'DELETE' })).status, 405);
+  assert.equal(r.publicCatalog().x402Url, 'https://shop.example/call/{id}');
+  assert.deepEqual(settled, []);
+});
+
+test('plain URL: any x402 client pays once and gets the upstream answer; the payment cannot be reused', async t => {
+  const { url, up, buyer, settled, plain, id } = await plainSetup(t);
+  let header;
+  const spy = (u, o) => { header = o.headers['payment-signature'] ?? header; return fetch(u, o); };
+  const got = await payX402({ url, input: { q: 1 }, method: 'POST', account: buyer, maxAtoms: 3000, fetch: spy });
+  assert.deepEqual(got.output, { ok: true, echo: '{"q":1}' });
+  assert.deepEqual(settled.map(s => [s.from, s.to, s.atoms]), [[buyer.address, account.address, 3000]]);
+  assert.deepEqual(up.seen.map(s => s.paid), [false, true]);
+  const again = await fetch(url, { method: 'POST', headers: { 'payment-signature': header }, body: '{}' });
+  assert.equal(again.status, 402);
+  assert.match((await again.json()).error, /already used/);
+  assert.equal(up.seen.length, 2);
+  // v1, GET with a query, as an older client does it
+  const v1 = async (u, o) => {
+    const res = await fetch(u, o);
+    if (res.status !== 402) return res;
+    return new Response(await res.text(), { status: 402 });
+  };
+  const old = await payX402({ url, input: { city: 'Kyiv' }, method: 'GET', account: buyer, maxAtoms: 3000, fetch: v1 });
+  assert.deepEqual(old.output, { ok: true, echo: '{"city":"Kyiv"}' });
+  await later(t, 900, () => plain.sweep());
+  assert.equal(settled.length, 2, 'a delivered sale is never refunded');
+  assert.equal(id.length, 16);
+});
+
+test('plain URL: a repriced upstream, a bad signature or an unsettled payment costs nobody anything', async t => {
+  const dear = await plainSetup(t, { reprice: 9000 });
+  await assert.rejects(payX402({ url: dear.url, input: {}, method: 'POST', account: dear.buyer, maxAtoms: 3000 }), /HTTP 502.*not charged/);
+  assert.deepEqual([dear.settled, dear.up.seen.filter(s => s.paid)], [[], []]);
+  const s = await plainSetup(t);
+  const liar = { address: s.buyer.address, signTypedData: x => account.signTypedData(x) };
+  await assert.rejects(payX402({ url: s.url, input: {}, method: 'POST', account: liar, maxAtoms: 3000 }), /HTTP 402.*invalid_signature/);
+  assert.equal(s.up.seen.length, 0);
+  s.state.settle = false;
+  await assert.rejects(payX402({ url: s.url, input: {}, method: 'POST', account: s.buyer, maxAtoms: 3000 }), /HTTP 402.*did not settle/);
+  assert.ok(s.up.seen.every(x => !x.paid), 'the upstream is not paid before the buyer has paid');
+  s.state.settle = true;
+  await later(t, 900, () => s.plain.sweep());
+  assert.deepEqual(s.settled, [], 'nothing was taken, so nothing is refunded');
+});
+
+test('plain URL: a call that fails after payment is refunded once, also after a restart', async t => {
+  const s = await plainSetup(t, { upstreamFetch: async (u, o) => o.headers['payment-signature'] ? new Response('{"error":"down"}', { status: 500 }) : fetch(u, o) });
+  await assert.rejects(payX402({ url: s.url, input: {}, method: 'POST', account: s.buyer, maxAtoms: 3000 }), /HTTP 502/);
+  assert.equal(s.settled.length, 1);
+  await s.plain.sweep();
+  assert.equal(s.settled.length, 1, 'not before our payment to the upstream has expired');
+  s.state.settle = false;
+  const restarted = s.make();
+  await later(t, 900, () => restarted.sweep());
+  assert.equal(s.settled.length, 1);
+  s.state.settle = true; // the facilitator is back: the next sweep gets it done
+  await later(t, 900, async () => { await restarted.sweep(); await restarted.sweep(); await s.make().sweep(); await s.plain.sweep(); });
+  assert.deepEqual(s.settled.slice(1).map(x => [x.from, x.to, x.atoms, x.nonce]),
+    [[account.address, s.buyer.address, 3000, refundNonce(s.settled[0].nonce)]]);
+});
+
+test('plain URL: no refund when the upstream took our payment and then failed', async t => {
+  let paid;
+  const s = await plainSetup(t, { upstreamFetch: async (u, o) => {
+    if (!o.headers['payment-signature']) return fetch(u, o);
+    paid = JSON.parse(Buffer.from(o.headers['payment-signature'], 'base64').toString()).payload.authorization;
+    return new Response('{}', { status: 500 });
+  } });
+  await assert.rejects(payX402({ url: s.url, input: {}, method: 'POST', account: s.buyer, maxAtoms: 3000 }), /HTTP 502/);
+  s.used.add(`${account.address} ${paid.nonce}`.toLowerCase());
+  await later(t, 900, async () => { await s.plain.sweep(); await s.make().sweep(); });
+  assert.equal(s.settled.length, 1);
+});
+
+test('configure: the plain x402 options go together', () => {
+  assert.throws(() => configure(['--wallet', 'k', '--x402-url', 'https://a.example/call']), /go together/);
+  const { x402 } = configure(['--wallet', 'k', '--x402-url', 'https://a.example/call/', '--x402-facilitator', 'https://f.example', '--x402-journal', 'j']);
+  assert.deepEqual([x402.url, x402.facilitator, x402.journal, x402.rpcs.length], ['https://a.example/call', 'https://f.example', 'j', 2]);
+  assert.equal(configure(['--wallet', 'k']).x402, null);
 });
