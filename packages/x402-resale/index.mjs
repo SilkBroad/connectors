@@ -14,12 +14,14 @@
 //   GET  /catalog.json    the public catalog: id, service, price, method, description, example
 //   GET  /offers.json     [{ url, offer }] for `silkbroad serve --connector-offers`
 //   GET  /health
+//   POST /mcp             read-only remote MCP server (streamable HTTP, JSON only): search_x402 over the catalog (mcp.mjs)
 import { readFileSync, writeFileSync, renameSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { privateKeyToAccount } from 'viem/accounts';
 import { buildCatalog, SOURCES } from './catalog.mjs';
+import { handleMcp } from './mcp.mjs';
 import { payX402, UpstreamError } from './pay.mjs';
 
 export const MAX_BODY = 1024 * 1024 + 4096;
@@ -45,6 +47,20 @@ export function createReseller({ account, margin = 1, maxCredits = 50, catalog =
       byId = new Map(next.entries.filter(e => priceOf(e) <= maxCredits).map(e => [e.id, e]));
     },
     get size() { return byId.size; },
+    // Catalog entries (public fields) where every word of q is in the description, URL id, method or tier name.
+    search({ q = '', maxPrice = Infinity, limit = 20 } = {}) {
+      const words = String(q).toLowerCase().split(/\s+/).filter(Boolean);
+      const hits = [];
+      for (const e of byId.values()) {
+        const price = priceOf(e);
+        if (!(price <= maxPrice)) continue;
+        const hay = `${e.description ?? ''} ${e.id} ${e.method ?? ''} ${service(price)}`.toLowerCase();
+        if (!words.every(w => hay.includes(w))) continue;
+        hits.push({ id: e.id, service: service(price), price, method: e.method, description: e.description, ...(e.example ? { example: e.example } : {}) });
+        if (hits.length >= limit) break;
+      }
+      return hits;
+    },
     get catalog() { return current; },
     publicCatalog() {
       return {
@@ -122,6 +138,8 @@ export function serveHTTP(r, { port = 0, host = '127.0.0.1', publicBase } = {}) 
       const base = publicBase ?? `http://${req.headers.host}`;
       return json(200, r.tiers.map(n => ({ url: `${base}/tier/${n}`, offer: n })));
     }
+    // Any path ending in /mcp, like catalog.json. Open to browsers (CORS); stateless, so no session id and no SSE stream.
+    if (path === '/mcp' || path.endsWith('/mcp')) return mcpHTTP(r, req, res);
     const match = /^\/tier\/([1-9][0-9]{0,3})\/(describe|validate|run)$/.exec(path);
     const n = match ? Number(match[1]) : NaN;
     if (!match || !r.tiers.includes(n)) return json(404, { error: 'not found' });
@@ -150,6 +168,32 @@ export function serveHTTP(r, { port = 0, host = '127.0.0.1', publicBase } = {}) 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => resolve(server));
+  });
+}
+
+const MCP_CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST, OPTIONS',
+  'access-control-allow-headers': 'content-type, accept, mcp-protocol-version, mcp-session-id' };
+const MAX_MCP_BODY = 64 * 1024;
+function mcpHTTP(r, req, res) {
+  const reply = (status, value) => {
+    res.writeHead(status, { ...MCP_CORS, 'cache-control': 'no-store', ...(value === undefined ? {} : { 'content-type': 'application/json' }),
+      ...(status === 405 ? { allow: 'POST, OPTIONS' } : {}) });
+    res.end(value === undefined ? '' : JSON.stringify(value));
+  };
+  if (req.method === 'OPTIONS') return reply(204);
+  if (req.method !== 'POST') return reply(405);
+  const chunks = [];
+  let size = 0;
+  req.on('data', chunk => {
+    size += chunk.length;
+    if (size > MAX_MCP_BODY) { reply(413, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'request too large' } }); req.destroy(); } else chunks.push(chunk);
+  });
+  req.on('end', () => {
+    if (res.headersSent) return;
+    let m;
+    try { m = JSON.parse(Buffer.concat(chunks).toString()); } catch { return reply(400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } }); }
+    const answer = handleMcp(r, m);
+    return answer === undefined ? reply(202) : reply(200, answer);
   });
 }
 

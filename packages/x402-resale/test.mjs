@@ -199,3 +199,44 @@ test('configure', () => {
   const c = configure(['--wallet', 'k', '--deny', 'A.com, b.org', '--margin', '0', '--public-url', 'https://n.example/']);
   assert.deepEqual([c.port, c.margin, c.maxCredits, c.deny, c.publicUrl], [8403, 0, 50, ['a.com', 'b.org'], 'https://n.example']);
 });
+
+test('remote MCP: initialize, tools/list and search_x402 over HTTP, notifications 202, no GET stream', async t => {
+  const r = createReseller({ account, margin: 1, maxCredits: 10, catalog: catalogOf(
+    { id: 'w', url: 'https://api.example.com/weather', method: 'GET', atoms: 2000, description: 'Weather forecast by city', example: { city: 'Kyiv' } },
+    { id: 'p', url: 'https://api.example.com/price', method: 'POST', atoms: 5000, description: 'Token price' }) });
+  const server = await serveHTTP(r);
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}/mcp`;
+  const rpc = async body => {
+    const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: JSON.stringify(body) });
+    assert.equal(res.headers.get('access-control-allow-origin'), '*');
+    return { status: res.status, body: res.status === 200 ? await res.json() : await res.text() };
+  };
+  const init = await rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  assert.equal(init.body.result.protocolVersion, '2025-03-26');
+  assert.deepEqual(init.body.result.capabilities, { tools: { listChanged: false } });
+  assert.equal((await rpc({ jsonrpc: '2.0', id: 9, method: 'initialize', params: { protocolVersion: '1999-01-01' } })).body.result.protocolVersion, '2025-06-18');
+  assert.equal((await rpc({ jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
+  const list = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  assert.deepEqual(list.body.result.tools.map(x => x.name), ['search_x402']);
+  const call = async args => (await rpc({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'search_x402', arguments: args } })).body.result;
+  const found = await call({ query: 'WEATHER kyiv' });
+  assert.equal(found.structuredContent.hits.length, 0, 'example values are not searched');
+  const weather = (await call({ query: 'weather forecast' })).structuredContent;
+  assert.equal(weather.count, 2);
+  assert.deepEqual(weather.hits, [{ id: 'w', service: 'x402/call-3-v1', price: 3, usd: 0.003, method: 'GET', description: 'Weather forecast by city',
+    buy_service_input: { resource: 'w', input: { city: 'Kyiv' } } }]);
+  assert.match(weather.how_to_buy, /buy_service/);
+  assert.deepEqual((await call({ max_price: 3 })).structuredContent.hits.map(h => h.id), ['w']);
+  assert.deepEqual((await call({ query: 'call-6' })).structuredContent.hits.map(h => h.id), ['p']);
+  assert.equal((await call({ limit: 1 })).structuredContent.hits.length, 1);
+  assert.equal((await call({ limit: 99 })).isError, true);
+  assert.equal((await call({ nope: 1 })).isError, true);
+  assert.equal((await rpc({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'buy', arguments: {} } })).body.error.code, -32602);
+  assert.equal((await rpc({ jsonrpc: '2.0', id: 5, method: 'resources/list' })).body.error.code, -32601);
+  assert.equal((await rpc([{ jsonrpc: '2.0', id: 6, method: 'ping' }])).body.error.code, -32600);
+  assert.equal((await fetch(url)).status, 405);
+  assert.equal((await fetch(url, { method: 'OPTIONS' })).status, 204);
+  assert.equal((await fetch(url, { method: 'POST', body: '{' })).status, 400);
+  assert.equal((await fetch(url.replace('/mcp', '/x402-resale/mcp'), { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'ping' }) })).status, 200);
+});
