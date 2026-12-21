@@ -6,7 +6,7 @@
   "type": "module",
   "bin": { "silkbroad-connector-x402-resale": "./index.mjs" },
   "exports": "./index.mjs",
-  "files": ["index.mjs", "catalog.mjs", "mcp.mjs", "pay.mjs", "README.md"],
+  "files": ["index.mjs", "catalog.mjs", "mcp.mjs", "pay.mjs", "plain.mjs", "README.md"],
   "engines": { "node": ">=22" },
   "dependencies": { "viem": "^2.21.0" }
 }

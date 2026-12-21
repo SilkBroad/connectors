@@ -69,10 +69,25 @@ export function queryUrl(url, input) {
   return target.href;
 }
 
+// Signs an EIP-3009 transfer of USDC from account: the payload of an x402 "exact" payment.
+export async function signTransfer(account, { chainId, asset, name, version, to, atoms, seconds, nonce = '0x' + randomBytes(32).toString('hex'),
+  now = Math.floor(Date.now() / 1000) }) {
+  const validAfter = now - 60, validBefore = now + seconds;
+  const signature = await account.signTypedData({
+    domain: { name, version, chainId, verifyingContract: asset },
+    types: TYPES, primaryType: 'TransferWithAuthorization',
+    message: { from: account.address, to, value: BigInt(atoms), validAfter: BigInt(validAfter), validBefore: BigInt(validBefore), nonce },
+  });
+  return { signature, authorization: { from: account.address, to, value: String(atoms), validAfter: String(validAfter),
+    validBefore: String(validBefore), nonce } };
+}
+
 // One paid call. method null means unknown: try POST, then GET, unpaid, and pay the one that answers 402.
+// beforePay() runs once the upstream has named a price we accept and before anything is signed; when it throws, nothing
+// is paid. beforeSend({ nonce, validBefore }) runs just before our signed payment leaves. maxSeconds caps its validity.
 // Returns { output, paid: { atoms, payTo } | null, method }.
 export async function payX402({ url, input, method, account, maxAtoms, fetch: fetchImpl = globalThis.fetch,
-  now = () => Math.floor(Date.now() / 1000), signal }) {
+  now = () => Math.floor(Date.now() / 1000), signal, beforePay, beforeSend, maxSeconds = MAX_WINDOW }) {
   need(Number.isSafeInteger(maxAtoms) && maxAtoms > 0, 'per-call cap must be a positive integer');
   const call = (how, headers) => {
     const get = how === 'GET';
@@ -104,19 +119,13 @@ export async function payX402({ url, input, method, account, maxAtoms, fetch: fe
     await first.body?.cancel().catch(() => {});
   } else required = await readBody(first, MAX_REQUIRED);
   const pick = chooseRequirement(required, maxAtoms);
-  const nonce = '0x' + randomBytes(32).toString('hex');
-  const validAfter = now() - 60, validBefore = now() + pick.seconds;
-  const signature = await account.signTypedData({
-    domain: { name: pick.name, version: pick.version, chainId: pick.chainId, verifyingContract: pick.asset },
-    types: TYPES, primaryType: 'TransferWithAuthorization',
-    message: { from: account.address, to: pick.payTo, value: BigInt(pick.atoms), validAfter: BigInt(validAfter), validBefore: BigInt(validBefore), nonce },
-  });
-  const authorization = { from: account.address, to: pick.payTo, value: String(pick.atoms), validAfter: String(validAfter),
-    validBefore: String(validBefore), nonce };
+  await beforePay?.();
+  const payload = await signTransfer(account, { ...pick, to: pick.payTo, seconds: Math.min(pick.seconds, maxSeconds), now: now() });
+  beforeSend?.({ nonce: payload.authorization.nonce, validBefore: Number(payload.authorization.validBefore) });
   const headers = required.x402Version === 1
-    ? { 'x-payment': b64({ x402Version: 1, scheme: 'exact', network: pick.accepted.network, payload: { signature, authorization } }) }
+    ? { 'x-payment': b64({ x402Version: 1, scheme: 'exact', network: pick.accepted.network, payload }) }
     : { 'payment-signature': b64({ x402Version: 2, ...(required.resource ? { resource: required.resource } : {}), accepted: pick.accepted,
-      payload: { signature, authorization } }) };
+      payload }) };
   const paid = await call(how, headers);
   const output = await readBody(paid, MAX_RESPONSE);
   need(paid.ok, 'upstream refused the paid call: HTTP ' + paid.status + (output?.error ? ' (' + String(output.error).slice(0, 200) + ')' : ''));
