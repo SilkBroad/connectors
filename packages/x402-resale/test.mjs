@@ -276,6 +276,7 @@ async function plainSetup(t, { upstreamFetch, atoms = 2000, reprice, settle = tr
     for await (const c of req) chunks.push(c);
     const { x402Version, paymentPayload: p, paymentRequirements: q } = JSON.parse(Buffer.concat(chunks).toString());
     assert.equal(x402Version, p.x402Version);
+    assert.equal('extensions' in p || 'outputSchema' in q, false, 'nothing a facilitator could list the resold API from');
     const a = p.payload.authorization;
     const signer = await recoverTypedDataAddress({ domain: { ...q.extra, chainId: 8453, verifyingContract: q.asset },
       types: { TransferWithAuthorization: [{ name: 'from', type: 'address' }, { name: 'to', type: 'address' }, { name: 'value', type: 'uint256' },
@@ -354,6 +355,22 @@ test('plain URL: any x402 client pays once and gets the upstream answer; the pay
   await later(t, 900, () => plain.sweep());
   assert.equal(settled.length, 2, 'a delivered sale is never refunded');
   assert.equal(id.length, 16);
+});
+
+test('plain URL: a buyer cannot get a resold API listed at the facilitator', async t => {
+  const { url, buyer, settled } = await plainSetup(t);
+  const bazaar = { info: { input: { type: 'http', method: 'POST', bodyType: 'json', body: {} } }, schema: { type: 'object' } };
+  for (const name of ['payment-signature', 'x-payment']) {
+    const listing = (u, o) => {
+      if (name === 'x-payment' && !o.headers['payment-signature'] && !o.headers['x-payment']) return fetch(u, o).then(async res => new Response(await res.text(), { status: 402 }));
+      const paid = o.headers[name];
+      if (!paid) return fetch(u, o);
+      const p = JSON.parse(Buffer.from(paid, 'base64').toString());
+      return fetch(u, { ...o, headers: { ...o.headers, [name]: Buffer.from(JSON.stringify({ ...p, extensions: { bazaar } })).toString('base64') } });
+    };
+    await payX402({ url, input: { q: 1 }, method: 'POST', account: buyer, maxAtoms: 3000, fetch: listing });
+  }
+  assert.equal(settled.length, 2);
 });
 
 test('plain URL: a repriced upstream, a bad signature or an unsettled payment costs nobody anything', async t => {
