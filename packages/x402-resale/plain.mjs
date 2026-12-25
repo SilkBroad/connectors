@@ -11,6 +11,7 @@
 // refuses a second refund.
 import { createHash } from 'node:crypto';
 import { appendFileSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import { getAddress } from 'viem';
 import { BASE_USDC } from './catalog.mjs';
 import { signTransfer, UpstreamError } from './pay.mjs';
@@ -35,6 +36,18 @@ export const refundNonce = nonce => '0x' + createHash('sha256').update('silkbroa
 
 class Refused extends Error {}
 const need = (cond, message) => { if (!cond) throw new Refused(message); };
+
+// A whole OpenAI chat completion as the event stream a client that asked for "stream": true expects, for upstreams that
+// don't stream. null for any other answer.
+export function completionEvents(output) {
+  if (!Array.isArray(output?.choices) || !output.choices.length || !output.choices.every(c => c?.message && typeof c.message === 'object')) return null;
+  const { choices, usage, ...rest } = output;
+  const event = (own, more) => 'data: ' + JSON.stringify({ ...rest, object: 'chat.completion.chunk', choices: own, ...more }) + '\n\n';
+  const text = choices.map(({ message, index }, i) => ({ index: index ?? i, finish_reason: null, delta: { ...message,
+    ...(Array.isArray(message.tool_calls) ? { tool_calls: message.tool_calls.map((t, n) => ({ index: n, ...t })) } : {}) } }));
+  const end = choices.map((c, i) => ({ index: c.index ?? i, delta: {}, finish_reason: c.finish_reason ?? 'stop' }));
+  return event(text) + event(end, usage ? { usage } : {}) + 'data: [DONE]\n\n';
+}
 
 // POST /verify and /settle of an x402 facilitator.
 export function facilitatorClient(url, { fetch: fetchImpl = globalThis.fetch, timeoutMs = 60_000 } = {}) {
@@ -74,7 +87,7 @@ export function openJournal(file) {
 }
 
 // sell: what the reseller provides (index.mjs): entry(id) -> { description, atoms } | null with atoms the buyer's
-// price, problem(id, input) -> string | null, call(id, input, { beforePay, beforeSend }) -> { output }.
+// price, problem(id, input) -> string | null, call(id, input, { beforePay, beforeSend, stream, signal }) -> { output | stream }.
 // used(authorizer, nonce) -> Promise<boolean>: USDC's authorizationState on Base.
 export function createPlain({ sell, account, facilitator, used, journal, url, log = () => {} }) {
   const base = url.replace(/\/+$/, '');
@@ -124,11 +137,14 @@ export function createPlain({ sell, account, facilitator, used, journal, url, lo
   async function sale(res, id, entry, input, pay) {
     const { nonce } = pay;
     let settled = null, tried = false, sent = false;
+    const stream = input.stream === true, gone = new AbortController();
+    // A buyer who hangs up stops the upstream too. Whether a refund is due is then read from the chain, as for any failure.
+    res.on('close', () => { if (!res.writableFinished) gone.abort(); });
     try {
       const verdict = await facilitator.verify(pay.payload, pay.terms);
       need(verdict.isValid, 'payment refused: ' + (verdict.invalidReason ?? 'invalid'));
-      const { output } = await sell.call(id, input, {
-        maxSeconds: WINDOW,
+      const { output, stream: events } = await sell.call(id, input, {
+        maxSeconds: WINDOW, stream, ...(stream ? { signal: gone.signal } : {}),
         async beforePay() {
           journal.update(nonce, { id, payer: pay.from, atoms: entry.atoms, validBefore: pay.validBefore, at: now() });
           tried = true;
@@ -138,11 +154,19 @@ export function createPlain({ sell, account, facilitator, used, journal, url, lo
         },
         beforeSend(upstream) { journal.update(nonce, { upstreamNonce: upstream.nonce, upstreamValidBefore: upstream.validBefore }); sent = true; },
       });
+      const paid = settled ? { 'payment-response': settled, 'x-payment-response': settled } : {};
+      const whole = stream && !events ? completionEvents(output) : null;
+      if (events || whole) {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*',
+          'access-control-expose-headers': 'PAYMENT-RESPONSE, X-PAYMENT-RESPONSE', ...paid });
+        if (events) await pipeline(events, res); // a stream that breaks off closes the connection, and the sale stays open for the sweeper
+      }
       if (settled) journal.close(nonce, 'delivered');
-      log({ event: 'plain-sold', resource: id, atoms: settled ? entry.atoms : 0 });
-      return send(res, 200, output, settled ? { 'payment-response': settled, 'x-payment-response': settled } : {});
+      log({ event: 'plain-sold', resource: id, atoms: settled ? entry.atoms : 0, ...(events ? { streamed: true } : {}) });
+      return whole ? res.end(whole) : events ? undefined : send(res, 200, output, paid);
     } catch (error) {
       log({ event: 'plain-failed', resource: id, settled: settled !== null, error: String(error.message).slice(0, 300) });
+      if (res.headersSent || res.destroyed) return res.destroy();
       if (error instanceof Refused) return ask(res, id, entry, error.message);
       const why = error instanceof UpstreamError ? error.message : 'the call failed';
       if (!tried) return send(res, 502, { error: why + '; you were not charged' });

@@ -30,6 +30,9 @@ answer as is.
   through the facilitator, and only then is the upstream paid.
 - If the call fails after the buyer was charged, the buyer is refunded on chain within about 10 minutes. The exception is
   an upstream that took our payment: then there is no refund, as when buying from it directly.
+- With `"stream": true` in the JSON body, server-sent events from the upstream are passed on as they arrive (up to 280
+  seconds and 8 MiB). An upstream that answers with a whole chat completion instead is turned into an event stream, so
+  OpenAI-style clients work with both. A stream that breaks off, or a buyer who hangs up, follows the refund rule above.
 - Keep the journal on a volume that survives restarts, and run one instance per journal: it holds the refunds still due.
 - The 402 carries no Bazaar discovery extension, and one a buyer adds is dropped before the facilitator sees the payment, so
   a sale never lists a resold API a second time in a facilitator's directory.

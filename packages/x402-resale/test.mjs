@@ -11,7 +11,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { checkTranscript } from '../../test/spec/connector.mjs';
 import { BASE_USDC, buildCatalog, byDemand, entryOf, publicHost, readSource, resourceId } from './catalog.mjs';
 import { payX402 } from './pay.mjs';
-import { createPlain, facilitatorClient, openJournal, refundNonce } from './plain.mjs';
+import { completionEvents, createPlain, facilitatorClient, openJournal, refundNonce } from './plain.mjs';
 import { configure, createReseller, keepFresh, serveHTTP, service } from './index.mjs';
 import { callKind, createUsage, who } from './usage.mjs';
 
@@ -420,6 +420,80 @@ test('plain URL: no refund when the upstream took our payment and then failed', 
   await assert.rejects(payX402({ url: s.url, input: {}, method: 'POST', account: s.buyer, maxAtoms: 3000 }), /HTTP 502/);
   s.used.add(`${account.address} ${paid.nonce}`.toLowerCase());
   await later(t, 900, async () => { await s.plain.sweep(); await s.make().sweep(); });
+  assert.equal(s.settled.length, 1);
+});
+
+// What a buyer who asks for "stream": true reads, with the upstream's paid answer replaced.
+const sse = (parts, { fail } = {}) => new Response(new ReadableStream({ async start(c) {
+  for (const p of parts) { c.enqueue(new TextEncoder().encode(p)); await new Promise(r => setTimeout(r, 30)); }
+  if (fail) c.error(new Error('gone')); else c.close();
+} }), { headers: { 'content-type': 'text/event-stream; charset=utf-8' } });
+const isPaid = o => o.headers['payment-signature'] !== undefined;
+const chatInput = { model: 'm', stream: true, messages: [{ role: 'user', content: 'Hi' }] };
+
+test('plain URL: a streamed answer reaches the buyer piece by piece, with the payment receipt', async t => {
+  const parts = ['data: {"a":1}\n\n', 'data: {"a":2}\n\n', 'data: [DONE]\n\n'];
+  let accept;
+  const s = await plainSetup(t, { upstreamFetch: async (u, o) => { accept = o.headers.accept; return isPaid(o) ? sse(parts) : fetch(u, o); } });
+  let response;
+  const got = await payX402({ url: s.url, input: chatInput, method: 'POST', account: s.buyer, maxAtoms: 3000, stream: true,
+    fetch: async (u, o) => (response = await fetch(u, o)) });
+  assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+  assert.equal(JSON.parse(Buffer.from(response.headers.get('payment-response'), 'base64')).success, true);
+  const seen = [];
+  for await (const chunk of got.stream) seen.push(Buffer.from(chunk).toString());
+  assert.equal(seen.join(''), parts.join(''));
+  assert.ok(seen.length > 1, 'not held back until the end');
+  assert.match(accept, /text\/event-stream/);
+  await later(t, 900, () => s.make().sweep());
+  assert.equal(s.settled.length, 1, 'delivered: no refund');
+});
+
+test('plain URL: a stream that breaks off, or a buyer who hangs up, is refunded only when the upstream was not paid', async t => {
+  for (const upstreamTook of [false, true]) for (const hangUp of [false, true]) {
+    let ours, open = 0;
+    const s = await plainSetup(t, { upstreamFetch: async (u, o) => {
+      if (!isPaid(o)) return fetch(u, o);
+      ours = JSON.parse(Buffer.from(o.headers['payment-signature'], 'base64').toString()).payload.authorization;
+      if (!hangUp) return sse(['data: 1\n\n'], { fail: true });
+      open++;
+      return new Response(new ReadableStream({ start(c) { // like fetch, the body fails when the call is aborted
+        c.enqueue(new TextEncoder().encode('data: 1\n\n'));
+        o.signal.addEventListener('abort', () => { open--; c.error(o.signal.reason); });
+      } }),
+        { headers: { 'content-type': 'text/event-stream' } });
+    } });
+    const stop = new AbortController();
+    const got = await payX402({ url: s.url, input: chatInput, method: 'POST', account: s.buyer, maxAtoms: 3000, stream: true, signal: stop.signal });
+    await assert.rejects(async () => { for await (const _ of got.stream) if (hangUp) stop.abort(); });
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal(open, 0, 'the upstream is not left streaming to nobody');
+    if (upstreamTook) s.used.add(`${account.address} ${ours.nonce}`.toLowerCase());
+    await later(t, 900, async () => { await s.plain.sweep(); await s.make().sweep(); });
+    assert.equal(s.settled.length, upstreamTook ? 1 : 2);
+  }
+});
+
+test('plain URL: a buyer who asks for a stream gets one from an upstream that cannot stream', async t => {
+  const completion = { id: 'c1', object: 'chat.completion', created: 1, model: 'm', usage: { total_tokens: 3 },
+    choices: [{ index: 0, message: { role: 'assistant', content: 'Hello' }, finish_reason: 'length' }] };
+  const bodies = [];
+  const s = await plainSetup(t, { upstreamFetch: async (u, o) => {
+    const { stream } = JSON.parse(o.body);
+    bodies.push(stream);
+    return stream ? Response.json({ error: 'no streaming' }, { status: 400 }) : isPaid(o) ? Response.json(completion) : fetch(u, o);
+  } });
+  const got = await payX402({ url: s.url, input: chatInput, method: 'POST', account: s.buyer, maxAtoms: 3000, stream: true });
+  let text = '';
+  for await (const chunk of got.stream) text += Buffer.from(chunk);
+  const events = text.trim().split('\n\n').map(e => e.slice(6));
+  assert.equal(events.pop(), '[DONE]');
+  const [first, last] = events.map(e => JSON.parse(e));
+  assert.deepEqual([first.object, first.id, first.choices[0].delta.content, first.choices[0].finish_reason], ['chat.completion.chunk', 'c1', 'Hello', null]);
+  assert.deepEqual([last.choices[0].finish_reason, last.usage.total_tokens], ['length', 3]);
+  assert.deepEqual(bodies, [true, false, false], 'asked again unpaid, then paid without stream');
+  assert.equal(completionEvents({ ok: true }), null, 'other answers pass through as they are');
+  await later(t, 900, () => s.plain.sweep());
   assert.equal(s.settled.length, 1);
 });
 
