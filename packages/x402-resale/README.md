@@ -51,7 +51,8 @@ silkbroad serve ... --offer 2 --connector-url ... --connector-offers offers.json
 
 HTTP connector transport only (SilkBroad/spec `spec/connectors.md`), one connector per price:
 `GET /tier/N/describe`, `POST /tier/N/validate`, `POST /tier/N/run`. Also `GET /catalog.json` (the public catalog:
-id, service, price, method, description, example input; not the upstream URL), `GET /offers.json` and `GET /health`.
+id, service, price, method, description, example input and `buyers`, the wallets that paid the original API in the last 30
+days where its discovery list reports them; most demanded first; not the upstream URL), `GET /offers.json` and `GET /health`.
 
 `ghcr.io/silkbroad/connector-x402-resale` (amd64, arm64; `.github/workflows/image-x402-resale.yml`) runs it on
 port 8403; mount the wallet key and pass `--wallet`.

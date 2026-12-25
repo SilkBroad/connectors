@@ -53,7 +53,8 @@ export function createReseller({ account, margin = 1, maxCredits = 50, catalog =
       byId = new Map(next.entries.filter(e => priceOf(e) <= maxCredits).map(e => [e.id, e]));
     },
     get size() { return byId.size; },
-    // Catalog entries (public fields) where every word of q is in the description, URL id, method or tier name.
+    // Catalog entries (public fields) where every word of q is in the description, URL id, method or tier name,
+    // in catalog order: most demanded first.
     search({ q = '', maxPrice = Infinity, limit = 20 } = {}) {
       const words = String(q).toLowerCase().split(/\s+/).filter(Boolean);
       const hits = [];
@@ -62,7 +63,7 @@ export function createReseller({ account, margin = 1, maxCredits = 50, catalog =
         if (!(price <= maxPrice)) continue;
         const hay = `${e.description ?? ''} ${e.id} ${e.method ?? ''} ${service(price)}`.toLowerCase();
         if (!words.every(w => hay.includes(w))) continue;
-        hits.push({ id: e.id, service: service(price), price, method: e.method, description: e.description, ...(e.example ? { example: e.example } : {}) });
+        hits.push({ id: e.id, service: service(price), price, method: e.method, description: e.description, ...(e.example ? { example: e.example } : {}), ...(e.buyers ? { buyers: e.buyers } : {}) });
         if (hits.length >= limit) break;
       }
       return hits;
@@ -76,7 +77,7 @@ export function createReseller({ account, margin = 1, maxCredits = 50, catalog =
         ...(callUrl ? { x402Url: callUrl + '/{id}' } : {}),
         input: '{ "resource": id, "input": upstream JSON body (POST) or query (GET) }',
         entries: [...byId.values()].map(e => ({ id: e.id, service: service(priceOf(e)), price: priceOf(e),
-          method: e.method, description: e.description, ...(e.example ? { example: e.example } : {}) })),
+          method: e.method, description: e.description, ...(e.example ? { example: e.example } : {}), ...(e.buyers ? { buyers: e.buyers } : {}) })),
       };
     },
     describe(n) {
