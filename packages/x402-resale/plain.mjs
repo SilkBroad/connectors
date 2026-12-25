@@ -114,8 +114,11 @@ export function createPlain({ sell, account, facilitator, used, journal, url, lo
     need(Number(z.value) === entry.atoms, 'authorization value must be exactly ' + entry.atoms);
     need(Number(z.validBefore) >= now() + MIN_LEFT, 'authorization is about to expire');
     need(Number(z.validBefore) <= now() + WINDOW + 60, `authorization valid for more than ${WINDOW} seconds`);
+    // Facilitators list what they settle in their public directories when a discovery extension comes with the payment.
+    // These APIs are already listed there by their own sellers, so a buyer's extensions stop here.
+    const { extensions, ...payment } = p;
     return { nonce: z.nonce.toLowerCase(), from: getAddress(z.from.toLowerCase()), validBefore: Number(z.validBefore),
-      payload: v1 ? p : { ...p, resource: p.resource ?? resourceOf(id, entry) }, terms: v1 ? termsV1(id, entry) : terms(account.address, entry.atoms) };
+      payload: v1 ? payment : { ...payment, resource: p.resource ?? resourceOf(id, entry) }, terms: v1 ? termsV1(id, entry) : terms(account.address, entry.atoms) };
   }
 
   async function sale(res, id, entry, input, pay) {

@@ -31,7 +31,8 @@ answer as is.
 - If the call fails after the buyer was charged, the buyer is refunded on chain within about 10 minutes. The exception is
   an upstream that took our payment: then there is no refund, as when buying from it directly.
 - Keep the journal on a volume that survives restarts, and run one instance per journal: it holds the refunds still due.
-- The 402 carries no Bazaar discovery extension.
+- The 402 carries no Bazaar discovery extension, and one a buyer adds is dropped before the facilitator sees the payment, so
+  a sale never lists a resold API a second time in a facilitator's directory.
 
 ## Usage totals
 
