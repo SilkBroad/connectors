@@ -13,6 +13,8 @@ const MAX_REQUIRED = 16 * 1024;
 export const MAX_RESPONSE = 1024 * 1024;
 const MAX_WINDOW = 3600;
 const TIMEOUT_MS = 120_000;
+const STREAM_MS = 280_000;          // a streamed answer may take longer, but ends before a payment's 300 s run out
+const MAX_STREAM = 8 * 1024 * 1024; // server-sent events repeat a wrapper around every token
 const TYPES = {
   TransferWithAuthorization: [
     { name: 'from', type: 'address' }, { name: 'to', type: 'address' }, { name: 'value', type: 'uint256' },
@@ -37,6 +39,16 @@ async function readBody(response, limit) {
   }
   const text = Buffer.concat(chunks).toString('utf8');
   try { return JSON.parse(text); } catch { return text; }
+}
+
+const isStream = response => /^text\/event-stream\b/i.test(response.headers.get('content-type') ?? '');
+async function* streamBody(response) {
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.length;
+    need(size <= MAX_STREAM, 'upstream stream over ' + MAX_STREAM + ' bytes');
+    yield chunk;
+  }
 }
 
 // The cheapest option we can pay: exact, Base mainnet, USDC, at most maxAtoms.
@@ -85,16 +97,21 @@ export async function signTransfer(account, { chainId, asset, name, version, to,
 // One paid call. method null means unknown: try POST, then GET, unpaid, and pay the one that answers 402.
 // beforePay() runs once the upstream has named a price we accept and before anything is signed; when it throws, nothing
 // is paid. beforeSend({ nonce, validBefore }) runs just before our signed payment leaves. maxSeconds caps its validity.
-// Returns { output, paid: { atoms, payTo } | null, method }.
+// stream: the buyer reads server-sent events. When the upstream sends them, the result has stream (an async iterable that
+// throws if the upstream breaks off) in place of output. An upstream that refuses "stream": true before payment is asked
+// again without it.
+// Returns { output | stream, paid: { atoms, payTo } | null, method }.
 export async function payX402({ url, input, method, account, maxAtoms, fetch: fetchImpl = globalThis.fetch,
-  now = () => Math.floor(Date.now() / 1000), signal, beforePay, beforeSend, maxSeconds = MAX_WINDOW }) {
+  now = () => Math.floor(Date.now() / 1000), signal, beforePay, beforeSend, maxSeconds = MAX_WINDOW, stream = false }) {
   need(Number.isSafeInteger(maxAtoms) && maxAtoms > 0, 'per-call cap must be a positive integer');
+  const answer = async response => stream && response.ok && isStream(response) ? { stream: streamBody(response) } : { output: await readBody(response, MAX_RESPONSE) };
   const call = (how, headers) => {
-    const get = how === 'GET';
+    const get = how === 'GET', limit = AbortSignal.timeout(stream ? STREAM_MS : TIMEOUT_MS);
+    const accept = stream ? 'text/event-stream, application/json' : 'application/json';
     return fetchImpl(get ? queryUrl(url, input) : url, {
       method: how, redirect: 'error',
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS),
-      headers: get ? { accept: 'application/json', ...headers } : { 'content-type': 'application/json', accept: 'application/json', ...headers },
+      signal: signal ? AbortSignal.any([signal, limit]) : limit,
+      headers: get ? { accept, ...headers } : { 'content-type': 'application/json', accept, ...headers },
       ...(get ? {} : { body: JSON.stringify(input ?? {}) }),
     });
   };
@@ -106,10 +123,15 @@ export async function payX402({ url, input, method, account, maxAtoms, fetch: fe
     if (first.status === 402 || ![404, 405].includes(first.status) || t === tries.at(-1)) break;
     await first.body?.cancel().catch(() => {});
   }
+  if (stream && [400, 422].includes(first.status) && input?.stream === true) {
+    await first.body?.cancel().catch(() => {});
+    input = { ...input, stream: false };
+    first = await call(how, {});
+  }
   if (first.status !== 402) {
-    const output = await readBody(first, MAX_RESPONSE);
+    const free = await answer(first);
     need(first.ok, 'upstream answered HTTP ' + first.status);
-    return { output, paid: null, method: how };
+    return { ...free, paid: null, method: how };
   }
   const header = first.headers.get('payment-required');
   let required;
@@ -127,7 +149,7 @@ export async function payX402({ url, input, method, account, maxAtoms, fetch: fe
     : { 'payment-signature': b64({ x402Version: 2, ...(required.resource ? { resource: required.resource } : {}), accepted: pick.accepted,
       payload }) };
   const paid = await call(how, headers);
-  const output = await readBody(paid, MAX_RESPONSE);
-  need(paid.ok, 'upstream refused the paid call: HTTP ' + paid.status + (output?.error ? ' (' + String(output.error).slice(0, 200) + ')' : ''));
-  return { output, paid: { atoms: pick.atoms, payTo: pick.payTo }, method: how };
+  const got = await answer(paid);
+  need(paid.ok, 'upstream refused the paid call: HTTP ' + paid.status + (got.output?.error ? ' (' + String(got.output.error).slice(0, 200) + ')' : ''));
+  return { ...got, paid: { atoms: pick.atoms, payTo: pick.payTo }, method: how };
 }
