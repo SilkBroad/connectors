@@ -24,7 +24,7 @@ import { pathToFileURL } from 'node:url';
 import { createPublicClient, fallback, http, parseAbi } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { base } from 'viem/chains';
-import { BASE_USDC, buildCatalog, SOURCES } from './catalog.mjs';
+import { BASE_USDC, buildCatalog, sellerTag, SOURCES } from './catalog.mjs';
 import { handleMcp } from './mcp.mjs';
 import { payX402, UpstreamError } from './pay.mjs';
 import { createPlain, facilitatorClient, openJournal } from './plain.mjs';
@@ -77,7 +77,8 @@ export function createReseller({ account, margin = 1, maxCredits = 50, catalog =
         ...(callUrl ? { x402Url: callUrl + '/{id}' } : {}),
         input: '{ "resource": id, "input": upstream JSON body (POST) or query (GET) }',
         entries: [...byId.values()].map(e => ({ id: e.id, service: service(priceOf(e)), price: priceOf(e),
-          method: e.method, description: e.description, ...(e.example ? { example: e.example } : {}), ...(e.buyers ? { buyers: e.buyers } : {}) })),
+          method: e.method, description: e.description, ...(e.example ? { example: e.example } : {}),
+          ...(e.buyers ? { buyers: e.buyers, calls: e.calls } : {}), seller: sellerTag(e.url) })),
       };
     },
     describe(n) {
