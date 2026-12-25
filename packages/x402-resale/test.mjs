@@ -227,7 +227,7 @@ test('configure', () => {
 
 test('remote MCP: initialize, tools/list and search_x402 over HTTP, notifications 202, no GET stream', async t => {
   const r = createReseller({ account, margin: 1, maxCredits: 10, catalog: catalogOf(
-    { id: 'w', url: 'https://api.example.com/weather', method: 'GET', atoms: 2000, description: 'Weather forecast by city', example: { city: 'Kyiv' } },
+    { id: 'w', url: 'https://api.example.com/weather', method: 'GET', atoms: 2000, description: 'Weather forecast by city', example: { city: 'Kyiv' }, buyers: 7 },
     { id: 'p', url: 'https://api.example.com/price', method: 'POST', atoms: 5000, description: 'Token price' }) });
   const server = await serveHTTP(r);
   t.after(() => server.close());
@@ -250,10 +250,10 @@ test('remote MCP: initialize, tools/list and search_x402 over HTTP, notification
   const weather = (await call({ query: 'weather forecast' })).structuredContent;
   assert.equal(weather.count, 2);
   assert.deepEqual(weather.hits, [{ id: 'w', service: 'x402/call-3-v1', price: 3, usd: 0.003, method: 'GET', description: 'Weather forecast by city',
-    buy_service_input: { resource: 'w', input: { city: 'Kyiv' } } }]);
+    buyers_30d: 7, buy_service_input: { resource: 'w', input: { city: 'Kyiv' } } }]);
   assert.match(weather.how_to_buy, /buy_service/);
   assert.deepEqual((await call({ max_price: 3 })).structuredContent.hits.map(h => h.id), ['w']);
-  assert.deepEqual((await call({ query: 'call-6' })).structuredContent.hits.map(h => h.id), ['p']);
+  assert.deepEqual((await call({ query: 'call-6' })).structuredContent.hits.map(h => [h.id, 'buyers_30d' in h]), [['p', false]]);
   assert.equal((await call({ limit: 1 })).structuredContent.hits.length, 1);
   assert.equal((await call({ limit: 99 })).isError, true);
   assert.equal((await call({ nope: 1 })).isError, true);
