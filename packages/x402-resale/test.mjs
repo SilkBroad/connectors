@@ -10,6 +10,7 @@ import { recoverTypedDataAddress } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { checkTranscript } from '../../test/spec/connector.mjs';
 import { BASE_USDC, buildCatalog, entryOf, publicHost, readSource, resourceId } from './catalog.mjs';
+import { handleMcp } from './mcp.mjs';
 import { payX402 } from './pay.mjs';
 import { createPlain, facilitatorClient, openJournal, refundNonce } from './plain.mjs';
 import { configure, createReseller, keepFresh, serveHTTP, service } from './index.mjs';
@@ -425,4 +426,15 @@ test('usage: totals per day, action and kind of client, readable only with the p
 test('usage is off without a key', async t => {
   const { url } = await plainSetup(t);
   assert.equal((await fetch(url.replace(/call.*/, 'usage.json'))).status, 404);
+});
+
+test('remote MCP: hits carry the plain x402 URL only when the seller serves them', () => {
+  const catalog = catalogOf({ id: 'w', url: 'https://api.example.com/weather', method: 'GET', atoms: 2000, description: 'Weather' });
+  const find = callUrl => handleMcp(createReseller({ account, margin: 1, maxCredits: 10, catalog, callUrl }),
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search_x402', arguments: {} } }).result.structuredContent;
+  const served = find('https://shop.example/call');
+  assert.equal(served.hits[0].x402_url, 'https://shop.example/call/w');
+  assert.match(served.how_to_buy, /x402_url.*install the SilkBroad CLI/);
+  assert.equal(find(undefined).hits[0].x402_url, undefined);
+  assert.match(find(undefined).how_to_buy, /^Install the SilkBroad CLI/);
 });
