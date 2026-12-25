@@ -14,6 +14,7 @@
 //   GET  /catalog.json    the public catalog: id, service, price, method, description, example
 //   GET  /offers.json     [{ url, offer }] for `silkbroad serve --connector-offers`
 //   GET  /health
+//   GET  /usage.json      encrypted daily totals of how the public endpoints are used (usage.mjs; --usage-key)
 //   GET|POST /call/ID     the same entry as a plain x402 endpoint, no SilkBroad client needed (plain.mjs; --x402-url)
 //   POST /mcp             read-only remote MCP server (streamable HTTP, JSON only): search_x402 over the catalog (mcp.mjs)
 import { readFileSync, writeFileSync, renameSync, realpathSync } from 'node:fs';
@@ -27,6 +28,7 @@ import { BASE_USDC, buildCatalog, SOURCES } from './catalog.mjs';
 import { handleMcp } from './mcp.mjs';
 import { payX402, UpstreamError } from './pay.mjs';
 import { createPlain, facilitatorClient, openJournal } from './plain.mjs';
+import { callKind, createUsage, mcpKind, who } from './usage.mjs';
 
 export const MAX_BODY = 1024 * 1024 + 4096;
 export const ATOMS_PER_CREDIT = 1000;
@@ -140,7 +142,7 @@ export function createReseller({ account, margin = 1, maxCredits = 50, catalog =
 }
 
 // The spec's HTTP transport, one connector per tier under /tier/N.
-export function serveHTTP(r, { port = 0, host = '127.0.0.1', publicBase, plain } = {}) {
+export function serveHTTP(r, { port = 0, host = '127.0.0.1', publicBase, plain, usage } = {}) {
   const server = createServer((req, res) => {
     const json = (status, value, type = 'application/json') => {
       res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' });
@@ -149,15 +151,20 @@ export function serveHTTP(r, { port = 0, host = '127.0.0.1', publicBase, plain }
     const path = new URL(req.url, 'http://x').pathname;
     if (req.method === 'GET' && path === '/health') return json(200, { ok: true, entries: r.size, updatedAt: r.catalog?.updatedAt ?? null });
     // Any path ending in /catalog.json, so a proxy can publish it under its own prefix.
-    if (req.method === 'GET' && path.endsWith('/catalog.json')) return json(200, r.publicCatalog());
+    if (req.method === 'GET' && path.endsWith('/catalog.json')) {
+      usage?.count('catalog-read', who(req.headers));
+      return json(200, r.publicCatalog());
+    }
+    if (usage && req.method === 'GET' && path.endsWith('/usage.json')) return json(200, usage.report());
     if (req.method === 'GET' && path === '/offers.json') {
       const base = publicBase ?? `http://${req.headers.host}`;
       return json(200, r.tiers.map(n => ({ url: `${base}/tier/${n}`, offer: n })));
     }
     // Any path ending in /mcp, like catalog.json. Open to browsers (CORS); stateless, so no session id and no SSE stream.
-    if (path === '/mcp' || path.endsWith('/mcp')) return mcpHTTP(r, req, res);
+    if (path === '/mcp' || path.endsWith('/mcp')) return mcpHTTP(r, req, res, usage);
     const call = plain && /\/call\/([^/]+)$/.exec(path);
     if (call) {
+      if (usage) res.on('finish', () => usage.count(callKind(req.method, req.headers, res.statusCode), who(req.headers)));
       return void plain.handle(req, res, call[1]).catch(() => { if (res.headersSent) res.destroy(); else json(500, { error: 'internal error' }); });
     }
     const match = /^\/tier\/([1-9][0-9]{0,3})\/(describe|validate|run)$/.exec(path);
@@ -178,6 +185,7 @@ export function serveHTTP(r, { port = 0, host = '127.0.0.1', publicBase, plain }
       try { m = JSON.parse(Buffer.concat(chunks).toString()); } catch { return json(400); }
       if (m?.type !== match[2] || typeof m.id !== 'string') return json(400);
       if (m.type === 'validate') return ndjson(200, [r.validate(n, m)]);
+      usage?.count('network-job', 'node');
       const controller = new AbortController();
       res.on('close', () => { if (!res.writableFinished) controller.abort(); });
       res.writeHead(200, { 'content-type': 'application/x-ndjson' });
@@ -194,7 +202,7 @@ export function serveHTTP(r, { port = 0, host = '127.0.0.1', publicBase, plain }
 const MCP_CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST, OPTIONS',
   'access-control-allow-headers': 'content-type, accept, mcp-protocol-version, mcp-session-id' };
 const MAX_MCP_BODY = 64 * 1024;
-function mcpHTTP(r, req, res) {
+function mcpHTTP(r, req, res, usage) {
   const reply = (status, value) => {
     res.writeHead(status, { ...MCP_CORS, 'cache-control': 'no-store', ...(value === undefined ? {} : { 'content-type': 'application/json' }),
       ...(status === 405 ? { allow: 'POST, OPTIONS' } : {}) });
@@ -213,6 +221,7 @@ function mcpHTTP(r, req, res) {
     let m;
     try { m = JSON.parse(Buffer.concat(chunks).toString()); } catch { return reply(400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } }); }
     const answer = handleMcp(r, m);
+    usage?.count(mcpKind(m, answer), who(req.headers));
     return answer === undefined ? reply(202) : reply(200, answer);
   });
 }
@@ -243,14 +252,16 @@ export function keepFresh(r, { cache, refreshHours = 6, build = buildCatalog, bu
 
 const USAGE = `usage: silkbroad-connector-x402-resale --wallet KEYFILE [--http PORT] [--host HOST] [--margin CREDITS] [--max-credits N]
   [--deny host,host] [--source URL]... [--cache FILE] [--refresh-hours H] [--public-url URL]
-  [--x402-url URL --x402-facilitator URL --x402-journal FILE [--x402-rpc URL]...]  # sell each entry at URL/ID to any x402 client`;
+  [--x402-url URL --x402-facilitator URL --x402-journal FILE [--x402-rpc URL]...]  # sell each entry at URL/ID to any x402 client
+  [--usage-key BASE64_SPKI]  # daily usage totals at /usage.json, encrypted to this RSA public key`;
 
 export function configure(argv) {
   const { values: o } = parseArgs({ args: argv, options: {
     wallet: { type: 'string' }, http: { type: 'string' }, host: { type: 'string' }, margin: { type: 'string' },
     'max-credits': { type: 'string' }, deny: { type: 'string' }, source: { type: 'string', multiple: true },
     cache: { type: 'string' }, 'refresh-hours': { type: 'string' }, 'public-url': { type: 'string' },
-    'x402-url': { type: 'string' }, 'x402-facilitator': { type: 'string' }, 'x402-journal': { type: 'string' }, 'x402-rpc': { type: 'string', multiple: true } } });
+    'x402-url': { type: 'string' }, 'x402-facilitator': { type: 'string' }, 'x402-journal': { type: 'string' }, 'x402-rpc': { type: 'string', multiple: true },
+    'usage-key': { type: 'string' } } });
   const whole = (v, d, name, min = 0) => {
     if (v === undefined) return d;
     if (!/^\d+$/.test(v) || Number(v) < min) throw new Error(`--${name} must be a whole number >= ${min}\n${USAGE}`);
@@ -263,8 +274,10 @@ export function configure(argv) {
   if (plain.some(v => v !== undefined) !== plain.every(v => v !== undefined) || (o['x402-rpc'] && !o['x402-url'])) {
     throw new Error(`--x402-url, --x402-facilitator and --x402-journal go together\n${USAGE}`);
   }
+  let usage = null;
+  try { if (o['usage-key'] !== undefined) usage = createUsage(o['usage-key']); } catch (error) { throw new Error(`--usage-key: ${error.message}\n${USAGE}`); }
   return {
-    x402: o['x402-url'] === undefined ? null : { url: o['x402-url'].replace(/\/+$/, ''), facilitator: o['x402-facilitator'],
+    usage, x402: o['x402-url'] === undefined ? null : { url: o['x402-url'].replace(/\/+$/, ''), facilitator: o['x402-facilitator'],
       journal: o['x402-journal'], rpcs: o['x402-rpc'] ?? ['https://mainnet.base.org', 'https://base-rpc.publicnode.com'] },
     walletFile: o.wallet, port, host: o.host ?? '127.0.0.1',
     margin: whole(o.margin, 1, 'margin'), maxCredits: whole(o['max-credits'], 50, 'max-credits', 2),
@@ -300,7 +313,7 @@ if (main) {
     void sweep();
     sweeper = setInterval(sweep, 60_000);
   }
-  const server = await serveHTTP(r, { port: config.port, host: config.host, plain });
+  const server = await serveHTTP(r, { port: config.port, host: config.host, plain, usage: config.usage });
   const { address, port } = server.address();
   log({ event: 'listening', url: `http://${address.includes(':') ? `[${address}]` : address}:${port}`, payer: account.address, tiers: r.tiers.length });
   const stop = () => { fresh.stop(); clearInterval(sweeper); server.close(() => process.exit(0)); };

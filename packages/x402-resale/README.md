@@ -33,6 +33,13 @@ answer as is.
 - Keep the journal on a volume that survives restarts, and run one instance per journal: it holds the refunds still due.
 - The 402 carries no Bazaar discovery extension.
 
+## Usage totals
+
+With `--usage-key BASE64_SPKI`, the connector counts per day what its public endpoints are used for (MCP connections and
+searches, catalog reads, price checks and payments on the plain URLs, jobs from the node) and by what kind of client. It
+keeps totals only, in memory: no IP addresses, search words or payers. `GET /usage.json` answers them encrypted to that
+RSA key (format in `usage.mjs`).
+
 ## Run
 
 ```sh
