@@ -84,7 +84,12 @@ test('the catalog lists proven demand first and says how many wallets paid', asy
   const r = createReseller({ account, catalog: { updatedAt: null, entries, sources: [] } });
   assert.deepEqual(r.search({ q: 'price', limit: 2 }).map(h => h.buyers), [60, 40]);
   assert.equal(r.publicCatalog().entries[0].buyers, 60);
-  assert.ok(!('buyers' in r.publicCatalog().entries.at(-1)) && !('calls' in r.publicCatalog().entries[0]));
+  const shown = r.publicCatalog().entries;
+  assert.equal(shown[0].calls, 900);
+  assert.ok(!('buyers' in shown.at(-1)) && !('calls' in shown.at(-1)));
+  assert.equal(shown[0].seller, shown[2].seller, 'one tag per upstream host');
+  assert.equal(new Set(shown.map(e => e.seller)).size, 5);
+  assert.ok(shown.every(e => /^[0-9a-f]{8}$/.test(e.seller)));
 });
 
 // A local x402 seller: answers 402 to an unpaid call on its method, checks the signed authorization on a paid one.
@@ -196,7 +201,7 @@ test('HTTP transport: one spec connector per tier, offers.json and catalog.json'
   const cat = await (await fetch(base + '/x402-resale/catalog.json')).json();
   assert.equal(cat.count, 1);
   assert.deepEqual(cat.sources, []);
-  assert.deepEqual(cat.entries, [{ id: 'h', service: 'x402/call-3-v1', price: 3, method: 'POST', description: 'h' }]);
+  assert.deepEqual(cat.entries, [{ id: 'h', service: 'x402/call-3-v1', price: 3, method: 'POST', description: 'h', seller: '12ca17b4' }]);
   assert.deepEqual(await (await fetch(base + '/health')).json(), { ok: true, entries: 1, updatedAt: '2026-12-20T00:00:00Z' });
 });
 

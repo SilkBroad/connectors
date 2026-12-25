@@ -16,6 +16,9 @@ const text = (value, max) => typeof value === 'string' ? value.replace(/\s+/g, '
 // Short and stable: the same URL keeps its id across refreshes and hosts.
 export const resourceId = url => createHash('sha256').update(url).digest('hex').slice(0, 16);
 
+// Same tag = same upstream host, so readers of the public catalog can count sellers without seeing any upstream URL.
+export const sellerTag = url => createHash('sha256').update(new URL(url).hostname).digest('hex').slice(0, 8);
+
 // A host is denied when it or a parent domain is on the list.
 export function denied(host, deny = []) {
   const h = host.toLowerCase();
