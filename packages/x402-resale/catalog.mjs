@@ -22,6 +22,32 @@ export function denied(host, deny = []) {
   return deny.some(d => h === d || h.endsWith('.' + d));
 }
 
+// How often an API is used at its source, as the discovery list reports it for the last 30 days (Coinbase's `quality`).
+function usageOf(item) {
+  const buyers = Number(item.quality?.l30DaysUniquePayers), calls = Number(item.quality?.l30DaysTotalCalls);
+  return Number.isSafeInteger(buyers) && buyers > 0 && Number.isSafeInteger(calls) && calls >= buyers ? { buyers, calls } : {};
+}
+
+// Proven demand: grows with the number of paying wallets, four times weaker when each of them paid only once
+// (wallet farms and one-off fees look like that).
+export const demand = ({ buyers = 0, calls = 0 }) => buyers && Math.log2(1 + buyers) * (0.25 + 0.75 * Math.min(1, calls / buyers - 1));
+
+// Most demanded first, then cheapest. Every further API of the same host counts for less, so one busy host does not
+// fill the top of the list.
+export function byDemand(entries) {
+  const price = (x, y) => x.atoms - y.atoms || x.url.localeCompare(y.url);
+  const seen = new Map();
+  return entries.map(e => ({ e, score: demand(e) }))
+    .sort((x, y) => y.score - x.score || price(x.e, y.e))
+    .map(({ e, score }) => {
+      const { host } = new URL(e.url), nth = (seen.get(host) ?? 0) + 1;
+      seen.set(host, nth);
+      return { e, score: score / Math.sqrt(nth) };
+    })
+    .sort((x, y) => y.score - x.score || price(x.e, y.e))
+    .map(({ e }) => e);
+}
+
 // Only public internet names: no IP literals, single labels or local/cluster suffixes, so a listing cannot point
 // the reseller at its own network.
 export function publicHost(host) {
@@ -58,24 +84,30 @@ export function entryOf(item, { maxAtoms, deny = [] }) {
     atoms,
     description: text(a.description || item.metadata?.description || item.description, 240),
     ...(example === undefined ? {} : { example }),
+    ...usageOf(item),
   };
 }
 
-// Keeps the cheapest entry per URL from each batch of items; sorted() lists them cheapest first.
+// Keeps the cheapest entry per URL from each batch of items; sorted() lists them by demand
+// (byDemand). Usage is kept whichever batch reported it.
 export function collector(options) {
   const byUrl = new Map();
   return {
     add(items) {
       for (const item of items) {
         const e = entryOf(item, options);
-        if (e && (!byUrl.has(e.url) || byUrl.get(e.url).atoms > e.atoms)) byUrl.set(e.url, e);
+        if (!e) continue;
+        const known = byUrl.get(e.url);
+        const usage = [e, known].find(x => x?.buyers);
+        const kept = known && known.atoms <= e.atoms ? known : e;
+        byUrl.set(e.url, usage ? { ...kept, buyers: usage.buyers, calls: usage.calls } : kept);
       }
     },
-    sorted: () => [...byUrl.values()].sort((x, y) => x.atoms - y.atoms || x.url.localeCompare(y.url)),
+    sorted: () => byDemand([...byUrl.values()]),
   };
 }
 
-// All entries, cheapest first, one per URL.
+// All entries, one per URL, most demanded first.
 export function entriesOf(items, options) {
   const c = collector(options);
   c.add(items);

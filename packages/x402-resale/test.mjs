@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { recoverTypedDataAddress } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { checkTranscript } from '../../test/spec/connector.mjs';
-import { BASE_USDC, buildCatalog, entryOf, publicHost, readSource, resourceId } from './catalog.mjs';
+import { BASE_USDC, buildCatalog, byDemand, entryOf, publicHost, readSource, resourceId } from './catalog.mjs';
 import { payX402 } from './pay.mjs';
 import { createPlain, facilitatorClient, openJournal, refundNonce } from './plain.mjs';
 import { configure, createReseller, keepFresh, serveHTTP, service } from './index.mjs';
@@ -64,6 +64,27 @@ test('readSource pages, waits out 429 and keeps what it read before a failure', 
       : [{ resource: 'https://one.example.com/x', accepts: [accept(4000)] }] }) });
   assert.deepEqual(full.entries.map(e => [e.url, e.atoms]), [['https://two.example.com/y', 1000], ['https://one.example.com/x', 4000]]);
   assert.deepEqual(full.sources.map(s => s.read), [2, 1]);
+});
+
+test('the catalog lists proven demand first and says how many wallets paid', async () => {
+  const item = (url, atoms, payers, calls) => ({ resource: url, accepts: [accept(atoms)], description: 'price feed',
+    ...(payers === undefined ? {} : { quality: { l30DaysUniquePayers: payers, l30DaysTotalCalls: calls } }) });
+  const lists = { a: [item('https://unused.example.com/x', 1000), item('https://once.example.com/x', 1000, 100, 100),
+    item('https://busy.example.com/1', 5000, 60, 900), item('https://busy.example.com/2', 5000, 59, 900),
+    item('https://other.example.com/x', 2000, 40, 400), item('https://odd.example.com/x', 1000, -3, 'x')],
+  // The second list knows the same API, dearer or cheaper, but not its usage.
+  b: [item('https://busy.example.com/1', 4000)] };
+  const { entries } = await buildCatalog({ sources: ['https://a.example/l', 'https://b.example/l'], maxAtoms: 50_000,
+    fetch: async url => Response.json({ items: lists[new URL(url).host[0]] }) });
+  assert.deepEqual(entries.map(e => new URL(e.url).host.split('.')[0] + e.url.at(-1)), ['busy1', 'otherx', 'busy2', 'oncex', 'oddx', 'unusedx'],
+    'returning buyers beat one-off payers, a second API of one host counts for less, the unused come last');
+  assert.deepEqual([entries[0].atoms, entries[0].buyers, entries[0].calls], [4000, 60, 900]);
+  assert.equal(entries[4].buyers, undefined, 'nonsense counts are dropped');
+  assert.deepEqual(byDemand([...entries].reverse()), entries, 'the order does not depend on the input order');
+  const r = createReseller({ account, catalog: { updatedAt: null, entries, sources: [] } });
+  assert.deepEqual(r.search({ q: 'price', limit: 2 }).map(h => h.buyers), [60, 40]);
+  assert.equal(r.publicCatalog().entries[0].buyers, 60);
+  assert.ok(!('buyers' in r.publicCatalog().entries.at(-1)) && !('calls' in r.publicCatalog().entries[0]));
 });
 
 // A local x402 seller: answers 402 to an unpaid call on its method, checks the signed authorization on a paid one.
