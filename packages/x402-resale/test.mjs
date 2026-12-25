@@ -426,3 +426,12 @@ test('usage is off without a key', async t => {
   const { url } = await plainSetup(t);
   assert.equal((await fetch(url.replace(/call.*/, 'usage.json'))).status, 404);
 });
+
+test('remote MCP: hits carry the plain x402 URL when the connector sells them', async t => {
+  const { url, id } = await plainSetup(t);
+  const res = await fetch(url.replace(/\/x402-resale.*/, '/mcp'), { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1,
+    method: 'tools/call', params: { name: 'search_x402', arguments: { query: 'weather' } } }) });
+  const { hits, how_to_buy } = (await res.json()).result.structuredContent;
+  assert.equal(hits[0].x402_url, 'https://shop.example/call/' + id);
+  assert.match(how_to_buy, /x402_url.*buy_service/s);
+});
