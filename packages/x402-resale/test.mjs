@@ -344,11 +344,11 @@ test('plain URL: any x402 client pays once and gets the upstream answer; the pay
   const got = await payX402({ url, input: { q: 1 }, method: 'POST', account: buyer, maxAtoms: 3000, fetch: spy });
   assert.deepEqual(got.output, { ok: true, echo: '{"q":1}' });
   assert.deepEqual(settled.map(s => [s.from, s.to, s.atoms]), [[buyer.address, account.address, 3000]]);
-  assert.deepEqual(up.seen.map(s => s.paid), [false, true]);
+  assert.deepEqual(up.seen.map(s => s.paid), [false, false, true], 'the price question, then the call');
   const again = await fetch(url, { method: 'POST', headers: { 'payment-signature': header }, body: '{}' });
   assert.equal(again.status, 402);
   assert.match((await again.json()).error, /already used/);
-  assert.equal(up.seen.length, 2);
+  assert.equal(up.seen.length, 3);
   // v1, GET with a query, as an older client does it
   const v1 = async (u, o) => {
     const res = await fetch(u, o);
@@ -491,9 +491,44 @@ test('plain URL: a buyer who asks for a stream gets one from an upstream that ca
   const [first, last] = events.map(e => JSON.parse(e));
   assert.deepEqual([first.object, first.id, first.choices[0].delta.content, first.choices[0].finish_reason], ['chat.completion.chunk', 'c1', 'Hello', null]);
   assert.deepEqual([last.choices[0].finish_reason, last.usage.total_tokens], ['length', 3]);
-  assert.deepEqual(bodies, [true, false, false], 'asked again unpaid, then paid without stream');
+  assert.deepEqual(bodies, [false, true, false, false], 'the price question, then asked again unpaid and paid without stream');
   assert.equal(completionEvents({ ok: true }), null, 'other answers pass through as they are');
   await later(t, 900, () => s.plain.sweep());
+  assert.equal(s.settled.length, 1);
+});
+
+test('plain URL: an upstream that charges by request size is resold at the price of this very request', async t => {
+  let price = body => 2000 + 10 * body.length;
+  const s = await plainSetup(t, { upstreamFetch: async (u, o) => {
+    if (isPaid(o)) return Response.json({ ok: true, paid: JSON.parse(Buffer.from(o.headers['payment-signature'], 'base64')).payload.authorization.value });
+    return new Response(null, { status: 402, headers: { 'payment-required': Buffer.from(JSON.stringify({ x402Version: 2, accepts: [accept(price(o.body))] })).toString('base64') } });
+  } });
+  const text = n => ({ text: 'x'.repeat(n) }); // the body is n + 11 characters
+  const buy = (input, maxAtoms = 10_000) => payX402({ url: s.url, input, method: 'POST', account: s.buyer, maxAtoms });
+  assert.equal((await buy(text(300))).output.paid, '5110');
+  assert.deepEqual(s.settled.map(x => x.atoms), [7000], '5110 atoms are 6 credits, plus the margin');
+  const listed = await fetch(s.url, { method: 'POST' });
+  assert.equal((await listed.json()).accepts[0].maxAmountRequired, '3000', 'without a body, the listed price');
+  await assert.rejects(buy(text(300), 3000), /asks for no payment/, 'the buyer keeps the last word on the price');
+  const over = await fetch(s.url, { method: 'POST', body: JSON.stringify(text(2000)) });
+  assert.deepEqual([over.status, /over the \$0.01 limit/.test((await over.json()).error)], [400, true]);
+  // The price goes up between the question and the call: refused before the buyer is charged.
+  const normal = price;
+  let asked = 0;
+  price = body => asked++ ? 9000 : normal(body);
+  await assert.rejects(buy(text(300)), /not charged/);
+  // An amount between two prices, or above the most any call may cost, is not one we asked for.
+  for (const atoms of [6500, 11_000]) {
+    const lie = async (u, o) => {
+      const res = await fetch(u, o);
+      if (res.status !== 402) return res;
+      const required = JSON.parse(Buffer.from(res.headers.get('payment-required'), 'base64'));
+      required.accepts[0].amount = String(atoms);
+      return new Response(null, { status: 402, headers: { 'payment-required': Buffer.from(JSON.stringify(required)).toString('base64') } });
+    };
+    price = normal;
+    await assert.rejects(payX402({ url: s.url, input: text(300), method: 'POST', account: s.buyer, maxAtoms: 20_000, fetch: lie }), /402/);
+  }
   assert.equal(s.settled.length, 1);
 });
 

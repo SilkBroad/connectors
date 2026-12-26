@@ -26,6 +26,7 @@ const KEEP = 24 * 3600;      // seconds a closed sale stays in the journal
 const MAX_BODY = 64 * 1024;
 const MAX_HEADER = 16 * 1024;
 const MAX_ACTIVE = 32;
+const MAX_QUOTES = 16;       // price questions to upstreams at the same time; above it buyers see the listed price
 
 const now = () => Math.floor(Date.now() / 1000);
 const b64 = value => Buffer.from(JSON.stringify(value)).toString('base64');
@@ -87,10 +88,12 @@ export function openJournal(file) {
 }
 
 // sell: what the reseller provides (index.mjs): entry(id) -> { description, atoms } | null with atoms the buyer's
-// price, problem(id, input) -> string | null, call(id, input, { beforePay, beforeSend, stream, signal }) -> { output | stream }.
+// price, quote(id, input) -> atoms for this very request, maxAtoms and step (every price is a multiple of step, up to
+// maxAtoms), problem(id, input) -> string | null, call(id, input, { paid, beforePay, beforeSend, stream, signal }) -> { output | stream }.
 // used(authorizer, nonce) -> Promise<boolean>: USDC's authorizationState on Base.
 export function createPlain({ sell, account, facilitator, used, journal, url, log = () => {} }) {
   const base = url.replace(/\/+$/, '');
+  let quoting = 0;
   const active = new Set(); // nonces in progress: the sweeper leaves them alone
   const terms = (payTo, atoms) => ({ scheme: 'exact', network: NETWORK, amount: String(atoms), asset: ASSET, payTo, maxTimeoutSeconds: WINDOW, extra: EXTRA });
   const resourceOf = (id, entry) => ({ url: `${base}/${id}`, description: entry.description || 'x402 API resold by SilkBroad', mimeType: 'application/json' });
@@ -124,7 +127,7 @@ export function createPlain({ sell, account, facilitator, used, journal, url, lo
       && isUint(z.value) && isUint(z.validAfter) && isUint(z.validBefore), 'invalid authorization');
     need(sameAddress(z.to, account.address), 'authorization pays someone else');
     need(!sameAddress(z.from, account.address), 'the seller cannot buy from itself');
-    need(Number(z.value) === entry.atoms, 'authorization value must be exactly ' + entry.atoms);
+    need(Number(z.value) === entry.atoms, `authorization value must be ${entry.atoms}, or the price asked for this request`);
     need(Number(z.validBefore) >= now() + MIN_LEFT, 'authorization is about to expire');
     need(Number(z.validBefore) <= now() + WINDOW + 60, `authorization valid for more than ${WINDOW} seconds`);
     // Facilitators list what they settle in their public directories when a discovery extension comes with the payment.
@@ -144,7 +147,7 @@ export function createPlain({ sell, account, facilitator, used, journal, url, lo
       const verdict = await facilitator.verify(pay.payload, pay.terms);
       need(verdict.isValid, 'payment refused: ' + (verdict.invalidReason ?? 'invalid'));
       const { output, stream: events } = await sell.call(id, input, {
-        maxSeconds: WINDOW, stream, ...(stream ? { signal: gone.signal } : {}),
+        paid: entry.atoms, maxSeconds: WINDOW, stream, ...(stream ? { signal: gone.signal } : {}),
         async beforePay() {
           journal.update(nonce, { id, payer: pay.from, atoms: entry.atoms, validBefore: pay.validBefore, at: now() });
           tried = true;
@@ -177,6 +180,26 @@ export function createPlain({ sell, account, facilitator, used, journal, url, lo
     }
   }
 
+  // A payment above the listed price is one we asked for after a quote. Its amount is the buyer's signed word on the most
+  // the call may cost, and the upstream is asked again before anything is charged, so quotes need not be remembered.
+  function agreed(header, entry) {
+    let value = 0;
+    try { value = Number(JSON.parse(Buffer.from(header.slice(0, MAX_HEADER), 'base64').toString('utf8')).payload.authorization.value); } catch { /* readPayment says why */ }
+    return value > entry.atoms && value <= sell.maxAtoms && value % sell.step === 0 ? { ...entry, atoms: value } : entry;
+  }
+
+  // The terms for a request that came with a body but no payment: the upstream may charge by its size.
+  async function askFor(res, id, entry, input) {
+    if (quoting >= MAX_QUOTES || !input || typeof input !== 'object' || sell.problem(id, input)) return ask(res, id, entry, 'payment required');
+    let atoms;
+    quoting++;
+    try { atoms = await sell.quote(id, input); } finally { quoting--; }
+    if (atoms > sell.maxAtoms) return send(res, 400, { error: `this request costs $${atoms / 1e6}, over the $${sell.maxAtoms / 1e6} limit per call: `
+      + 'shorten it or ask for a shorter answer (max_tokens); you were not charged' });
+    if (atoms > entry.atoms) log({ event: 'plain-quoted', resource: id, listed: entry.atoms, atoms });
+    return ask(res, id, { ...entry, atoms }, 'payment required');
+  }
+
   async function handle(req, res, id) {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST',
@@ -184,10 +207,11 @@ export function createPlain({ sell, account, facilitator, used, journal, url, lo
       return res.end();
     }
     if (!['GET', 'HEAD', 'POST'].includes(req.method)) return send(res, 405, { error: 'GET or POST' }, { allow: 'GET, HEAD, POST, OPTIONS' });
-    const entry = sell.entry(id);
+    let entry = sell.entry(id);
     if (!entry) { req.resume(); return send(res, 404, { error: 'no such API in the catalog' }); }
     const v2 = req.headers['payment-signature'], v1 = req.headers['x-payment'];
-    if (req.method === 'HEAD' || (v2 === undefined && v1 === undefined)) { req.resume(); return ask(res, id, entry, 'payment required'); }
+    const paying = v2 !== undefined || v1 !== undefined;
+    if (req.method === 'HEAD' || (!paying && req.method === 'GET')) { req.resume(); return ask(res, id, entry, 'payment required'); }
     let input = {};
     if (req.method === 'GET') input = Object.fromEntries(new URL(req.url, 'http://x').searchParams);
     else {
@@ -198,10 +222,14 @@ export function createPlain({ sell, account, facilitator, used, journal, url, lo
         if (size > MAX_BODY) return send(res, 413, { error: `request body over ${MAX_BODY} bytes` }, { connection: 'close' });
         chunks.push(chunk);
       }
-      try { if (size > 0) input = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return send(res, 400, { error: 'request body must be JSON' }); }
+      try { if (size > 0) input = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {
+        return paying ? send(res, 400, { error: 'request body must be JSON' }) : ask(res, id, entry, 'payment required');
+      }
     }
+    if (!paying) return askFor(res, id, entry, input);
     const problem = sell.problem(id, input);
     if (problem) return send(res, 400, { error: problem });
+    entry = agreed(v2 ?? v1, entry);
     let pay;
     try {
       pay = readPayment(v2 ?? v1, v2 === undefined, id, entry);
