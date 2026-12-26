@@ -41,6 +41,25 @@ async function readBody(response, limit) {
   try { return JSON.parse(text); } catch { return text; }
 }
 
+// The 402 terms of a response: in the payment-required header (v2) or the body (v1).
+async function readRequired(response) {
+  const header = response.headers.get('payment-required');
+  if (!header) return readBody(response, MAX_REQUIRED);
+  need(header.length <= MAX_REQUIRED, 'upstream PAYMENT-REQUIRED too large');
+  await response.body?.cancel().catch(() => {});
+  try { return JSON.parse(Buffer.from(header, 'base64').toString('utf8')); } catch { throw new UpstreamError('upstream PAYMENT-REQUIRED is not base64 JSON'); }
+}
+
+// What the upstream asks for exactly this POST body, in USDC atoms, unpaid. null when it names no price we could pay.
+export async function quoteX402({ url, input, fetch: fetchImpl = globalThis.fetch, timeoutMs = 15_000 }) {
+  try {
+    const response = await fetchImpl(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
+      headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(input) });
+    if (response.status !== 402) { await response.body?.cancel().catch(() => {}); return null; }
+    return chooseRequirement(await readRequired(response), Number.MAX_SAFE_INTEGER).atoms;
+  } catch { return null; }
+}
+
 const isStream = response => /^text\/event-stream\b/i.test(response.headers.get('content-type') ?? '');
 async function* streamBody(response) {
   let size = 0;
@@ -133,13 +152,7 @@ export async function payX402({ url, input, method, account, maxAtoms, fetch: fe
     need(first.ok, 'upstream answered HTTP ' + first.status);
     return { ...free, paid: null, method: how };
   }
-  const header = first.headers.get('payment-required');
-  let required;
-  if (header) {
-    need(header.length <= MAX_REQUIRED, 'upstream PAYMENT-REQUIRED too large');
-    try { required = JSON.parse(Buffer.from(header, 'base64').toString('utf8')); } catch { need(false, 'upstream PAYMENT-REQUIRED is not base64 JSON'); }
-    await first.body?.cancel().catch(() => {});
-  } else required = await readBody(first, MAX_REQUIRED);
+  const required = await readRequired(first);
   const pick = chooseRequirement(required, maxAtoms);
   await beforePay?.();
   const payload = await signTransfer(account, { ...pick, to: pick.payTo, seconds: Math.min(pick.seconds, maxSeconds), now: now() });

@@ -28,6 +28,10 @@ answer as is.
 
 - The upstream is asked for its price, unpaid, before the buyer is charged. Then the buyer's payment is settled
   through the facilitator, and only then is the upstream paid.
+- The catalog price is for a request about the size of the example. When a POST comes with a body and no payment, the
+  upstream is asked for the price of that very request, so a long prompt gets a 402 with its own price (the upstream's,
+  rounded up to whole credits, plus the margin) instead of being refused later. Over `--max-credits` the answer is a 400
+  that names the price. A payment is good for the amount it is signed for, whatever was quoted before.
 - If the call fails after the buyer was charged, the buyer is refunded on chain within about 10 minutes. The exception is
   an upstream that took our payment: then there is no refund, as when buying from it directly.
 - With `"stream": true` in the JSON body, server-sent events from the upstream are passed on as they arrive (up to 280

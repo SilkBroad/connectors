@@ -6,7 +6,7 @@
 // x402/call-N-v1 sells any catalog endpoint whose price is N credits (1 credit = 1000 USDC atoms = $0.001):
 //   N = ceil(upstream atoms / 1000) + margin
 // Input { "resource": "<catalog id>", "input": { ... } }: input is the upstream's JSON body (POST) or query (GET).
-// Output: the upstream's answer. The seller's wallet pays the upstream, never more than the catalog price, and only
+// Output: the upstream's answer. The seller's wallet pays the upstream, never more than the buyer paid less the margin, and only
 // after the buyer's payment settled (the node's --pay-settle-first).
 //
 // HTTP transport only (SilkBroad/spec spec/connectors.md), one connector base URL per price:
@@ -26,7 +26,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { base } from 'viem/chains';
 import { BASE_USDC, buildCatalog, sellerTag, SOURCES } from './catalog.mjs';
 import { handleMcp } from './mcp.mjs';
-import { payX402, UpstreamError } from './pay.mjs';
+import { payX402, quoteX402, UpstreamError } from './pay.mjs';
 import { createPlain, facilitatorClient, openJournal } from './plain.mjs';
 import { callKind, createUsage, mcpKind, who } from './usage.mjs';
 
@@ -130,11 +130,20 @@ export function createReseller({ account, margin = 1, maxCredits = 50, catalog =
   };
   // The same goods for plain.mjs, which takes the payment itself. Prices are the ladder's, in USDC atoms.
   r.plain = {
+    maxAtoms: maxCredits * ATOMS_PER_CREDIT, step: ATOMS_PER_CREDIT,
     entry: id => byId.has(id) ? { description: byId.get(id).description, atoms: priceOf(byId.get(id)) * ATOMS_PER_CREDIT } : null,
+    // The price of one request, for upstreams that charge by its size: never under the entry's own. It may be over maxAtoms.
+    async quote(id, input) {
+      const entry = byId.get(id), listed = priceOf(entry) * ATOMS_PER_CREDIT;
+      if (entry.method === 'GET' || Object.keys(input).length === 0 || JSON.stringify(input) === JSON.stringify(entry.example)) return listed;
+      const atoms = await quoteX402({ url: entry.url, input: input.stream === true ? { ...input, stream: false } : input, fetch });
+      return atoms === null ? listed : Math.max(listed, priceOf({ atoms }) * ATOMS_PER_CREDIT);
+    },
     problem: (id, input) => r.problem(priceOf(byId.get(id)), { resource: id, input }),
-    async call(id, input, hooks) {
+    // paid: what the buyer pays. The upstream gets at most that less the margin.
+    async call(id, input, { paid, ...hooks }) {
       const entry = byId.get(id);
-      const result = await payX402({ url: entry.url, input, method: entry.method, account, maxAtoms: entry.atoms, fetch, ...hooks });
+      const result = await payX402({ url: entry.url, input, method: entry.method, account, maxAtoms: paid - margin * ATOMS_PER_CREDIT, fetch, ...hooks });
       if (result.method !== entry.method) entry.method = result.method;
       return result;
     },
